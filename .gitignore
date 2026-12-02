@@ -1,2 +1,5 @@
 .env
 .DS_Store
+
+# Local notes, not published
+README.md
