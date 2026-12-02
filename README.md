@@ -2,8 +2,10 @@
 
 [Nakama](https://heroiclabs.com/docs/nakama/) game server with PostgreSQL, and
 [Caddy](https://caddyserver.com/) for HTTPS, run by Docker Compose.
-Players sign up and sign in with email and password. Nakama stores only a bcrypt
-hash of the password (`users.password` column), never the password itself.
+Players sign up and sign in with a login and password (no email). Nakama needs an email
+to create an account, so the game sends a made-up one, `<login>@players.discopok.fun`;
+no mail is ever sent to it. Nakama stores only a bcrypt hash of the password
+(`users.password` column), never the password itself.
 
 Production: **https://discopok.fun** (server 195.209.213.51, Ubuntu).
 
