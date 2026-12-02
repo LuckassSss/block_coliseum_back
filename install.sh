@@ -16,20 +16,29 @@ warn() { printf '\033[1;31mWARNING: %s\033[0m\n' "$*"; }
 . /etc/os-release
 [ "$ID" = ubuntu ] || warn "made for Ubuntu, this is $PRETTY_NAME"
 
+# download.docker.com and Docker Hub are blocked in some regions (they redirect to
+# www.docker.com, 404). An earlier version of this script added that apt repository;
+# remove it, or every apt-get update fails.
+if [ -f /etc/apt/sources.list.d/docker.list ] && ! dpkg -s docker-ce >/dev/null 2>&1; then
+	rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc
+fi
+
 say "System packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -yq ca-certificates curl openssl ufw dnsutils cron
 
 if ! docker compose version >/dev/null 2>&1; then
-	say "Docker (official repository)"
-	install -m 0755 -d /etc/apt/keyrings
-	curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-	chmod a+r /etc/apt/keyrings/docker.asc
-	echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
-		> /etc/apt/sources.list.d/docker.list
-	apt-get update -q
-	apt-get install -yq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+	say "Docker (Ubuntu packages)"
+	apt-get install -yq docker.io docker-compose-v2
+fi
+
+# Pull Docker Hub images through Google's public mirror; Docker falls back to Hub itself.
+if [ ! -f /etc/docker/daemon.json ]; then
+	say "Docker image mirror: mirror.gcr.io"
+	mkdir -p /etc/docker
+	echo '{ "registry-mirrors": ["https://mirror.gcr.io"] }' > /etc/docker/daemon.json
+	systemctl restart docker 2>/dev/null || true
 fi
 systemctl enable --now docker cron
 

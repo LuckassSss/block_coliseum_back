@@ -22,7 +22,8 @@ sudo ./install.sh
 ```
 
 `install.sh` does everything:
-- installs Docker from Docker's official repository
+- installs Docker from Ubuntu's own packages, and pulls images through Google's Docker Hub
+  mirror (`mirror.gcr.io`), because download.docker.com and Docker Hub are blocked in some regions
 - creates `.env` with random secrets
 - opens only the SSH, HTTP and HTTPS ports in the firewall
 - checks the domain's DNS
