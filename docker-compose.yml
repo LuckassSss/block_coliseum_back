@@ -1,0 +1,80 @@
+# Block Coliseum backend: Nakama game server + PostgreSQL, and Caddy for HTTPS on the real server.
+# Local: cp .env.example .env && docker compose up -d     (game connects to http://127.0.0.1:7350)
+# Server: sudo ./install.sh                                (writes .env with COMPOSE_PROFILES=prod)
+
+x-logging: &logging
+  options:
+    max-size: "10m" # Docker keeps logs forever by default; cap them so the disk never fills
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_DB: nakama
+      POSTGRES_USER: nakama
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "nakama", "-d", "nakama"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    # No ports published: only Nakama talks to the database.
+
+  nakama:
+    image: heroiclabs/nakama:3.42.0
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >
+        /nakama/nakama migrate up --database.address "nakama:${POSTGRES_PASSWORD}@postgres:5432/nakama?sslmode=disable" &&
+        exec /nakama/nakama --name nakama1
+        --database.address "nakama:${POSTGRES_PASSWORD}@postgres:5432/nakama?sslmode=disable"
+        --logger.level INFO
+        --socket.server_key "${NAKAMA_SERVER_KEY:?set in .env}"
+        --session.encryption_key "${NAKAMA_SESSION_KEY:?set in .env}"
+        --session.refresh_encryption_key "${NAKAMA_REFRESH_KEY:?set in .env}"
+        --session.token_expiry_sec 7200
+        --session.refresh_token_expiry_sec 2592000
+        --runtime.http_key "${NAKAMA_HTTP_KEY:?set in .env}"
+        --console.username "${NAKAMA_CONSOLE_USER:?set in .env}"
+        --console.password "${NAKAMA_CONSOLE_PASSWORD:?set in .env}"
+        --console.signing_key "${NAKAMA_CONSOLE_SIGNING_KEY:?set in .env}"
+    # Both only on 127.0.0.1: the internet reaches Nakama through Caddy (HTTPS) only.
+    ports:
+      - "127.0.0.1:7350:7350" # client API (HTTP + websocket)
+      - "127.0.0.1:7351:7351" # admin console (on the server: open with an SSH tunnel)
+    healthcheck:
+      test: ["CMD", "/nakama/nakama", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # HTTPS for the real server: gets and renews a Let's Encrypt certificate for DOMAIN.
+  caddy:
+    image: caddy:2-alpine
+    profiles: [prod]
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      - nakama
+    command: caddy reverse-proxy --from "${DOMAIN:-localhost}" --to nakama:7350
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data # certificates; keep them so restarts don't hit Let's Encrypt limits
+
+volumes:
+  pgdata:
+  caddy_data:
