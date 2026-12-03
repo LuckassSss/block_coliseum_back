@@ -1,0 +1,78 @@
+//! Block Coliseum game server: player accounts (login + password) over a JSON HTTP API.
+//! Configuration comes from the environment: DATABASE_URL (required), PORT (default 7350),
+//! RUST_LOG (default "info").
+//! `block_server healthcheck` asks the running server whether it is healthy (for Docker).
+
+mod api;
+
+use std::{
+    io::{IsTerminal, Read, Write},
+    net::{SocketAddr, TcpStream},
+    time::Duration,
+};
+
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::EnvFilter;
+
+fn port() -> u16 {
+    std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7350)
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(if healthcheck() { 0 } else { 1 });
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(std::io::stdout().is_terminal()) // plain text in docker compose logs
+        .init();
+
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&url)
+        .await
+        .expect("can't connect to the database");
+    sqlx::migrate!().run(&db).await.expect("database migration failed");
+    tokio::spawn(api::remove_expired_sessions(db.clone()));
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port()));
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("can't open the port");
+    tracing::info!("listening on {addr}");
+    axum::serve(listener, api::router(db))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("server failed");
+}
+
+/// Docker stops the container with SIGTERM; Ctrl+C when run by hand.
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+    #[cfg(unix)]
+    let term = async {
+        let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("can't listen for SIGTERM");
+        s.recv().await
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<Option<()>>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    tracing::info!("shutting down");
+}
+
+/// The Docker image has no curl, so the binary checks itself: GET /healthcheck must answer 200.
+fn healthcheck() -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+        return false;
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let req = "GET /healthcheck HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).is_ok() && head.ends_with(b" 200")
+}

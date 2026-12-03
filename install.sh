@@ -2,7 +2,7 @@
 # Installs or updates the Block Coliseum backend on an Ubuntu server (22.04 or 24.04).
 # On the server, from this folder:  sudo ./install.sh
 # Safe to run again (after git pull, for example): it keeps .env and all data,
-# pulls new images and restarts what changed.
+# rebuilds the game server, pulls new images and restarts what changed.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
@@ -32,6 +32,8 @@ if ! docker compose version >/dev/null 2>&1; then
 	say "Docker (Ubuntu packages)"
 	apt-get install -yq docker.io docker-compose-v2
 fi
+# Compose builds the game server image with buildx.
+dpkg -s docker-buildx >/dev/null 2>&1 || apt-get install -yq docker-buildx
 
 # Pull Docker Hub images through Google's public mirror; Docker falls back to Hub itself.
 if [ ! -f /etc/docker/daemon.json ]; then
@@ -47,17 +49,10 @@ if [ ! -f .env ]; then
 	r() { openssl rand -hex 24; }
 	cat > .env <<EOF
 # Written by install.sh on $(date -u +%F). Keep this file private and backed up:
-# losing it means losing the database password and the admin console login.
+# losing it means losing the database password.
 COMPOSE_PROFILES=prod
 DOMAIN=$DOMAIN
 POSTGRES_PASSWORD=$(r)
-$(grep '^NAKAMA_SERVER_KEY=' .env.example)
-NAKAMA_SESSION_KEY=$(r)
-NAKAMA_REFRESH_KEY=$(r)
-NAKAMA_HTTP_KEY=$(r)
-NAKAMA_CONSOLE_USER=admin
-NAKAMA_CONSOLE_PASSWORD=$(r)
-NAKAMA_CONSOLE_SIGNING_KEY=$(r)
 EOF
 else
 	say "Secrets: keeping existing .env"
@@ -81,9 +76,14 @@ else
 	warn "$DOMAIN points to '$DNS_IP' but this server is '$MY_IP'. The HTTPS certificate can't be issued until the A record points here."
 fi
 
-say "Starting Postgres, Nakama and Caddy"
-docker compose pull -q
+say "Building the game server (first time: a few minutes)"
+docker compose pull -q --ignore-buildable
+docker compose build server
+
+say "Starting Postgres, the game server and Caddy"
+# --remove-orphans also stops the old Nakama container after an update from the Nakama version.
 docker compose up -d --remove-orphans
+docker image prune -f >/dev/null
 
 say "Waiting for https://$DOMAIN"
 ok=""
@@ -94,7 +94,7 @@ done
 if [ -n "$ok" ]; then
 	echo "Server is up over HTTPS."
 else
-	warn "no answer on https://$DOMAIN/healthcheck yet. See: docker compose logs caddy nakama"
+	warn "no answer on https://$DOMAIN/healthcheck yet. See: docker compose logs caddy server"
 fi
 
 say "Daily database backup at 03:30 (kept 14 days) in $BACKUPS"
@@ -111,8 +111,7 @@ cat <<EOF
 Done.
   Game API:       https://$DOMAIN
   Secrets:        $PWD/.env (copy it somewhere safe)
-  Admin console:  on your computer run  ssh -L 7351:127.0.0.1:7351 <user>@$DOMAIN
-                  then open http://127.0.0.1:7351 (login: admin / NAKAMA_CONSOLE_PASSWORD in .env)
-  Logs:           docker compose logs -f nakama
+  Database:       docker compose exec postgres psql -U nakama nakama
+  Logs:           docker compose logs -f server
   Backups:        $BACKUPS
 EOF
