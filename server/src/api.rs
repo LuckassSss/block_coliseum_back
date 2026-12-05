@@ -6,6 +6,8 @@
 //! POST   /v1/account/logout    Bearer token -> 204 (ends this session)
 //! DELETE /v1/account           Bearer token -> 204 (deletes the account and all its sessions)
 //! GET    /v1/match/ws          Bearer token -> WebSocket for online 1 vs 1 (play/protocol.rs)
+//! /v1/profile, /v1/quests/..., /v1/missions/claim, /v1/shop/buy, /v1/deck: game progress
+//!                              of the signed-in player (progress/routes.rs)
 //!
 //! Session: {token, login, expires_at (unix seconds)}. The token is sent back as
 //! `Authorization: Bearer <token>`; the database keeps only its SHA-256 hash.
@@ -39,6 +41,7 @@ pub fn router(db: PgPool, lobby: std::sync::Arc<crate::play::Lobby>) -> Router {
         .route("/v1/account/logout", post(logout))
         .route("/v1/account", delete(delete_account))
         .with_state(db.clone())
+        .merge(crate::progress::routes::router(db.clone()))
         .merge(crate::play::router(db, lobby))
         // The delete-account web page (pp_docs, on GitHub Pages) calls the API from a browser.
         // Allowing every origin is safe: sign-in uses a Bearer token, never cookies.
@@ -188,7 +191,7 @@ async fn start_session(db: &PgPool, player: Uuid, login: String) -> Result<Sessi
     Ok(Session { token, login, expires_at })
 }
 
-async fn signed_in_player(db: &PgPool, headers: &HeaderMap) -> Result<Uuid, ApiError> {
+pub(crate) async fn signed_in_player(db: &PgPool, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let expired = || ApiError::new(StatusCode::UNAUTHORIZED, "signed_out", "Please sign in again");
     let token = bearer(headers).ok_or_else(expired)?;
     sqlx::query_scalar("SELECT player_id FROM sessions WHERE token_hash = $1 AND expires_at > now()")
@@ -225,6 +228,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     Ok(tokio::task::spawn_blocking(f).await?)
 }
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -232,11 +236,16 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self { status, code, message: message.into() }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid", message)
     }
 }

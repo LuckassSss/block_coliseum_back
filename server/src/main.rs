@@ -1,11 +1,13 @@
 //! Block Coliseum game server: player accounts (login + password) over a JSON HTTP API,
-//! and online 1 vs 1 matches over a WebSocket (play/).
+//! signed-in players' game progress (progress/), and online 1 vs 1 matches over a
+//! WebSocket (play/).
 //! Configuration comes from the environment: DATABASE_URL (required), PORT (default 7350),
 //! RUST_LOG (default "info"), and the match settings listed in play/mod.rs.
 //! `block_server healthcheck` asks the running server whether it is healthy (for Docker).
 
 mod api;
 mod play;
+mod progress;
 mod sim;
 
 use std::{

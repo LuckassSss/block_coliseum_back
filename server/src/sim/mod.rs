@@ -5,7 +5,6 @@
 
 pub mod board;
 pub mod bot;
-#[allow(dead_code)] // the progress endpoints (next step) use the rest
 pub mod content;
 pub mod rng;
 

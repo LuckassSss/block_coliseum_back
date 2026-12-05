@@ -161,7 +161,7 @@ async fn upgrade(State(app): State<AppState>, headers: HeaderMap, ws: WebSocketU
     match crate::api::session_player(&app.db, &headers).await {
         Ok((id, login)) => ws
             .max_message_size(16 * 1024)
-            .on_upgrade(move |socket| connection(socket, app.lobby, id, login))
+            .on_upgrade(move |socket| connection(socket, app.lobby, app.db, id, login))
             .into_response(),
         Err(e) => e.into_response(),
     }
@@ -177,7 +177,7 @@ async fn send(socket: &mut WebSocket, m: &ServerMsg) -> bool {
 }
 
 /// One player's connection: reads their messages into the room, writes the room's to them.
-async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, id: Uuid, login: String) {
+async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uuid, login: String) {
     if !lobby.connected.lock().unwrap().insert(id) {
         send(&mut socket, &error("already_playing", "You are already in a match on another device")).await;
         close(socket).await;
@@ -226,6 +226,10 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, id: Uuid, login: S
             }
             Some(out) = out_rx.recv() => {
                 let last = matches!(out, ServerMsg::MatchEnd { .. });
+                if last {
+                    // The room played the match, so the server counts it (any result).
+                    tokio::spawn(crate::progress::routes::count_online_match(db.clone(), id));
+                }
                 if !send(&mut socket, &out).await || last {
                     break;
                 }
