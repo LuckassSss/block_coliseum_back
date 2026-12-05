@@ -8,17 +8,17 @@ pub mod bot;
 pub mod content;
 pub mod rng;
 
-use board::Skill;
+use board::{Passive, Skill};
 pub use content::content;
 
 pub const SLOTS: usize = board::SHAPES.len();
 
-/// A checked deck: what each of the 9 shapes fires, and whether its skin is a gem skin.
+/// A checked deck: what each of the 9 shapes fires, and the passive its skin brings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Deck {
     pub looks: Vec<String>,
     pub skills: [Option<Skill>; SLOTS],
-    pub gems: [bool; SLOTS],
+    pub passives: [Option<Passive>; SLOTS],
 }
 
 impl Deck {
@@ -29,7 +29,7 @@ impl Deck {
             return Err(format!("A deck has {SLOTS} skins, not {}", looks.len()));
         }
         let mut skills = [None; SLOTS];
-        let mut gems = [false; SLOTS];
+        let mut passives = [None; SLOTS];
         let c = content();
         for (p, look) in looks.iter().enumerate() {
             let Some(skin) = c.block(look) else {
@@ -39,9 +39,9 @@ impl Deck {
                 return Err(format!("{look} is in the deck twice"));
             }
             skills[p] = skin.skill();
-            gems[p] = skin.gem;
+            passives[p] = skin.passive();
         }
-        Ok(Deck { looks: looks.to_vec(), skills, gems })
+        Ok(Deck { looks: looks.to_vec(), skills, passives })
     }
 
     /// The bots' deck: each shape wears its own skill's basic skin, like offline bots.
@@ -87,7 +87,7 @@ pub fn outcome(a_over: bool, a_score: i64, b_over: bool, b_score: i64, time_up: 
 
 #[cfg(test)]
 mod tests {
-    use super::board::{Board, Effect, Skill, GARBAGE, H, W};
+    use super::board::{Board, Effect, Passive, Skill, GARBAGE, H, W};
     use super::bot::Bot;
     use super::*;
 
@@ -101,8 +101,8 @@ mod tests {
             }
         }
         while frames < 225_000 && if both { !(a.over && c.over) } else { !(a.over || c.over) } {
-            a.remote_redline = c.passive(Skill::Rush);
-            c.remote_redline = a.passive(Skill::Rush);
+            a.remote_redline = c.passive(Passive::Redline);
+            c.remote_redline = a.passive(Passive::Redline);
             a.update(0.016);
             pass(a, c);
             c.update(0.016);
@@ -143,8 +143,8 @@ mod tests {
 
         let mut a = Board::new(99);
         let mut c = Board::new(99);
-        a.set_loadout([Some(Skill::Freeze); 9], [true; 9]);
-        c.set_loadout([Some(Skill::Lift); 9], [false; 9]);
+        a.set_loadout([Some(Skill::Freeze); 9], [Some(Passive::Frostbite); 9]);
+        c.set_loadout([Some(Skill::Lift); 9], [None; 9]);
         let (mut ba, mut bc) = (Bot::new(0.15, 0.05, 3), Bot::new(0.3, 0.1, 4));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, true);
         assert_eq!(summary(f, &a, &c), [9884, 53326, 4044, 80, 17, 5, 2, 214, 66], "freeze set + gems vs lift set");
@@ -251,9 +251,13 @@ mod tests {
     #[test]
     fn gem_passives_can_be_turned_off() {
         let mut b = Board::new(1);
-        b.set_loadout(Skill::ALL.map(Some), [true; 9]);
+        b.set_loadout([Some(Skill::Shield); 9], [Some(Passive::Bastion); 9]);
+        for _ in 0..3 {
+            b.hard_drop(); // pieces wearing Bastion stay on the board
+        }
+        assert_eq!(b.passive(Passive::Bastion), 3);
         b.passives = false;
-        assert_eq!(b.passive(Skill::Shield), 0);
+        assert_eq!(b.passive(Passive::Bastion), 0);
     }
 
     #[test]
@@ -265,7 +269,7 @@ mod tests {
         let d = Deck::check(&ok).unwrap();
         assert_eq!(d.skills[0], None);
         assert_eq!(d.skills[2], Some(Skill::Freeze));
-        assert!(d.gems[3] && !d.gems[2], "Nova is a gem skin, Glacier isn't");
+        assert_eq!((d.passives[3], d.passives[2]), (Some(Passive::Nova), None), "Nova brings its passive, Glacier none");
         assert!(Deck::check(&ok[..8]).is_err(), "8 skins");
         let mut bad = ok.clone();
         bad[4] = "arena".into(); // a board, not a block skin

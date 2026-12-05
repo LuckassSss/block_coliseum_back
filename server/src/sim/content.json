@@ -2,52 +2,72 @@
   "allow_duplicate_skins": true,
   "daily": [
     {
-      "coins": 100,
+      "reward": {
+        "coins": 100
+      },
       "stat": "won",
       "target": 2
     },
     {
-      "coins": 60,
+      "reward": {
+        "coins": 60
+      },
       "stat": "played",
       "target": 3
     },
     {
-      "coins": 80,
+      "reward": {
+        "coins": 80
+      },
       "stat": "lines",
       "target": 30
     },
     {
-      "coins": 80,
+      "reward": {
+        "coins": 80
+      },
       "stat": "sent",
       "target": 8
     },
     {
-      "coins": 80,
+      "reward": {
+        "coins": 80
+      },
       "stat": "skills",
       "target": 15
     },
     {
-      "coins": 100,
+      "reward": {
+        "coins": 100
+      },
       "stat": "skill_freeze",
       "target": 3
     },
     {
-      "coins": 100,
+      "reward": {
+        "coins": 100
+      },
       "stat": "skill_shield",
       "target": 3
     },
     {
-      "coins": 100,
+      "reward": {
+        "coins": 100
+      },
       "stat": "skill_quake",
       "target": 2
     },
     {
-      "coins": 120,
+      "reward": {
+        "coins": 120
+      },
       "stat": "quads",
       "target": 1
     },
     {
-      "coins": 100,
+      "reward": {
+        "coins": 100
+      },
       "stat": "best_score",
       "target": 3000
     }
@@ -59,7 +79,6 @@
   "daily_count": 3,
   "default_board": "arena",
   "default_look": "default",
-  "level_gems": 20,
   "main": [
     {
       "reward": {
@@ -142,21 +161,37 @@
       "target": 10
     }
   ],
-  "mission_coins": [
-    50,
-    100,
-    200,
-    300,
-    400,
-    500
-  ],
-  "mission_gems": [
-    5,
-    5,
-    10,
-    10,
-    15,
-    20
+  "mission_level": {
+    "every": 5,
+    "reward": {
+      "gems": 20
+    }
+  },
+  "mission_rewards": [
+    {
+      "coins": 50,
+      "gems": 5
+    },
+    {
+      "coins": 100,
+      "gems": 5
+    },
+    {
+      "coins": 200,
+      "gems": 10
+    },
+    {
+      "coins": 300,
+      "gems": 10
+    },
+    {
+      "coins": 400,
+      "gems": 15
+    },
+    {
+      "coins": 500,
+      "gems": 20
+    }
   ],
   "missions": [
     {
@@ -212,8 +247,81 @@
       ]
     }
   ],
-  "missions_per_level": 5,
+  "passive_max": 3,
+  "passives": {
+    "arcane": {
+      "every": 4
+    },
+    "bastion": {
+      "holes": 1
+    },
+    "frostbite": {
+      "every": 10,
+      "secs": 0.3
+    },
+    "gunmetal": {
+      "score": 0.1
+    },
+    "magma": {
+      "slow": 0.05
+    },
+    "nova": {
+      "size": 1
+    },
+    "redline": {
+      "fast": 0.05
+    },
+    "reflection": {
+      "rows": 1
+    },
+    "vine": {
+      "every": 20
+    }
+  },
+  "set_tiers": [
+    {
+      "growth": 1,
+      "worn": 9
+    },
+    {
+      "growth": 0.5,
+      "worn": 6
+    },
+    {
+      "growth": 0.25,
+      "worn": 3
+    }
+  ],
   "shapes": 9,
+  "skill_params": {
+    "bomb": {
+      "radius": 1
+    },
+    "drill": {
+      "blocks": 4
+    },
+    "freeze": {
+      "secs": 1.5
+    },
+    "hook": {
+      "rows": 1
+    },
+    "lift": {
+      "rows": 1
+    },
+    "mirror": {
+      "rows": 1
+    },
+    "quake": {
+      "columns": 3
+    },
+    "rush": {
+      "secs": 3
+    },
+    "shield": {
+      "rows": 2
+    }
+  },
   "skills": [
     "drill",
     "shield",
@@ -228,232 +336,232 @@
   "skins": {
     "aegis": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 100,
       "skill": "shield"
     },
     "afterburn": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 170,
       "skill": "rush"
     },
     "anchor": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 100,
       "skill": "hook"
     },
     "arcane": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "arcane",
       "price": 8,
       "skill": "lift"
     },
     "arena": {
       "currency": "coins",
-      "gem": false,
       "kind": "board",
+      "passive": "",
       "price": 0,
       "skill": ""
     },
     "bastion": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "bastion",
       "price": 6,
       "skill": "shield"
     },
     "bedrock": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 130,
       "skill": "quake"
     },
     "bomb": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "bomb"
     },
     "default": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 0,
       "skill": ""
     },
     "diamond_bit": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 130,
       "skill": "drill"
     },
     "drill": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "drill"
     },
     "freeze": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "freeze"
     },
     "frostbite": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "frostbite",
       "price": 10,
       "skill": "freeze"
     },
     "fuse": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 170,
       "skill": "bomb"
     },
     "glacier": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 170,
       "skill": "freeze"
     },
     "gunmetal": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "gunmetal",
       "price": 8,
       "skill": "drill"
     },
     "hook": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "hook"
     },
     "lift": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "lift"
     },
     "magma": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "magma",
       "price": 8,
       "skill": "quake"
     },
     "marble": {
       "currency": "coins",
-      "gem": false,
       "kind": "board",
+      "passive": "",
       "price": 1500,
       "skill": ""
     },
     "midnight": {
       "currency": "coins",
-      "gem": false,
       "kind": "board",
+      "passive": "",
       "price": 300,
       "skill": ""
     },
     "mirror": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "mirror"
     },
     "nova": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "nova",
       "price": 10,
       "skill": "bomb"
     },
     "obsidian": {
       "currency": "gems",
-      "gem": true,
       "kind": "board",
+      "passive": "",
       "price": 50,
       "skill": ""
     },
     "prism": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 130,
       "skill": "mirror"
     },
     "quake": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "quake"
     },
     "redline": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "redline",
       "price": 10,
       "skill": "rush"
     },
     "reflection": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "reflection",
       "price": 8,
       "skill": "mirror"
     },
     "rush": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "rush"
     },
     "sand": {
       "currency": "coins",
-      "gem": false,
       "kind": "board",
+      "passive": "",
       "price": 700,
       "skill": ""
     },
     "shield": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 60,
       "skill": "shield"
     },
     "updraft": {
       "currency": "coins",
-      "gem": false,
       "kind": "block",
+      "passive": "",
       "price": 130,
       "skill": "lift"
     },
     "vine": {
       "currency": "gems",
-      "gem": true,
       "kind": "block",
+      "passive": "vine",
       "price": 6,
       "skill": "hook"
     }
@@ -541,5 +649,5 @@
       "mirror"
     ]
   ],
-  "version": 1
+  "version": 2
 }

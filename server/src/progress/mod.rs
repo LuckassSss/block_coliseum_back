@@ -409,7 +409,7 @@ impl Profile {
         }
         self.daily[slot].claimed = true;
         let date = self.daily_date.clone().unwrap_or_default();
-        self.pay(ch, format!("daily:{date}:{slot}"), d.coins, 0);
+        self.grant(ch, format!("daily:{date}:{slot}"), &d.reward);
         Ok(())
     }
 
@@ -422,14 +422,13 @@ impl Profile {
             return Err(refuse(StatusCode::FORBIDDEN, "not_ready", "Claim all of today's quests first"));
         }
         self.daily_bonus = true;
-        let b = &content().daily_bonus;
         let date = self.daily_date.clone().unwrap_or_default();
-        self.pay(ch, format!("daily_bonus:{date}"), b.coins, b.gems);
+        self.grant(ch, format!("daily_bonus:{date}"), &content().daily_bonus);
         Ok(())
     }
 
     /// Claims tier `tier` (0-based) of the mission for `stat`, the next one. Every
-    /// missions_per_level claims also pays level_gems.
+    /// mission_level.every claims also pays the level's reward, in the same ledger row.
     pub fn claim_mission(&mut self, ch: &mut Changes, stat: &str, tier: usize) -> Result<(), ApiError> {
         let c = content();
         let Some(m) = c.missions.iter().find(|m| m.stat == stat) else {
@@ -447,8 +446,11 @@ impl Profile {
         }
         self.mission_tiers.insert(stat.to_string(), tier + 1);
         let claimed: usize = self.mission_tiers.values().sum();
-        let level = if claimed as i64 % c.missions_per_level == 0 { c.level_gems } else { 0 };
-        self.pay(ch, format!("mission:{stat}:{tier}"), c.mission_coins[tier], c.mission_gems[tier] + level);
+        let mut reward = c.mission_rewards[tier].clone();
+        if claimed as i64 % c.mission_level.every == 0 {
+            reward = reward.plus(&c.mission_level.reward);
+        }
+        self.grant(ch, format!("mission:{stat}:{tier}"), &reward);
         Ok(())
     }
 
@@ -671,32 +673,48 @@ impl Profile {
         let c = content();
         let mut coins: i64 = c.stages.rewards[..self.beaten].iter().sum();
         let mut gems = 0;
+        let mut add = |(c, g): (i64, i64), times: i64| {
+            coins += c * times;
+            gems += g * times;
+        };
         for q in &c.main[..self.main_claimed] {
-            coins += q.reward.coins;
-            gems += q.reward.gems;
-            for id in q.reward.skins.iter().filter(|id| !self.owns(id)) {
-                let (skin, _) = c.item(id).expect("content.json checks reward items");
-                match skin.currency {
-                    Currency::Coins => coins += skin.price,
-                    Currency::Gems => gems += skin.price,
-                }
-            }
+            add(self.worth(&q.reward), 1);
         }
         let mut claims = 0;
         for &tiers in self.mission_tiers.values() {
-            coins += c.mission_coins[..tiers].iter().sum::<i64>();
-            gems += c.mission_gems[..tiers].iter().sum::<i64>();
+            for r in &c.mission_rewards[..tiers] {
+                add(self.worth(r), 1);
+            }
             claims += tiers as i64;
         }
-        gems += claims / c.missions_per_level * c.level_gems;
+        add(self.worth(&c.mission_level.reward), claims / c.mission_level.every);
         let days = (self.stat("played") / limits::IMPORT_MATCHES_PER_DAY).min(limits::IMPORT_DAYS_MAX);
-        let mut best: Vec<i64> = c.daily.iter().map(|d| d.coins).collect();
-        best.sort_unstable_by(|a, b| b.cmp(a));
-        coins += days * (best.iter().take(c.daily_count).sum::<i64>() + c.daily_bonus.coins);
-        gems += days * c.daily_bonus.gems;
+        // A day's best: the quests paying the most coins, and (maybe others) the most gems.
+        let daily: Vec<(i64, i64)> = c.daily.iter().map(|d| self.worth(&d.reward)).collect();
+        let mut best_c: Vec<i64> = daily.iter().map(|w| w.0).collect();
+        let mut best_g: Vec<i64> = daily.iter().map(|w| w.1).collect();
+        best_c.sort_unstable_by(|a, b| b.cmp(a));
+        best_g.sort_unstable_by(|a, b| b.cmp(a));
+        let day = (best_c.iter().take(c.daily_count).sum::<i64>(), best_g.iter().take(c.daily_count).sum::<i64>());
+        add(day, days);
+        add(self.worth(&c.daily_bonus), days);
         let replays = (self.stat("won") - self.beaten as i64).clamp(0, limits::IMPORT_REPLAYS_MAX);
         let replay_pay = (0..self.beaten).map(|i| c.stage_pay(i, false)).max().unwrap_or(0);
         coins += replays * replay_pay;
+        (coins, gems)
+    }
+
+    /// What a reward is worth in coins and gems: a skin not owned yet counts as its price.
+    fn worth(&self, r: &Reward) -> (i64, i64) {
+        let c = content();
+        let (mut coins, mut gems) = (r.coins, r.gems);
+        for id in r.skins.iter().filter(|id| !self.owns(id)) {
+            let (skin, _) = c.item(id).expect("content.json checks reward items");
+            match skin.currency {
+                Currency::Coins => coins += skin.price,
+                Currency::Gems => gems += skin.price,
+            }
+        }
         (coins, gems)
     }
 
@@ -722,7 +740,7 @@ impl Profile {
                 .iter()
                 .map(|q| {
                     let d = &c.daily[q.i];
-                    DailyView { i: q.i, stat: d.stat.clone(), target: d.target, coins: d.coins, progress: q.progress, claimed: q.claimed }
+                    DailyView { i: q.i, stat: d.stat.clone(), target: d.target, coins: d.reward.coins, progress: q.progress, claimed: q.claimed }
                 })
                 .collect(),
             daily_bonus: self.daily_bonus,
@@ -960,7 +978,7 @@ mod tests {
             p.daily[slot].progress = c.daily[p.daily[slot].i].target;
             assert_eq!(code(p.claim_daily(&mut ch, slot)), "ok");
             assert_eq!(code(p.claim_daily(&mut ch, slot)), "already_claimed");
-            coins += c.daily[p.daily[slot].i].coins;
+            coins += c.daily[p.daily[slot].i].reward.coins;
         }
         assert_eq!(code(p.claim_daily_bonus(&mut ch)), "ok");
         assert_eq!(code(p.claim_daily_bonus(&mut ch)), "already_claimed");

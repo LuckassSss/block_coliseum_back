@@ -13,7 +13,7 @@ use super::{
     Config, Seat,
 };
 use crate::sim::{
-    board::{Board, Skill},
+    board::{Board, Passive},
     bot::Bot,
     outcome, Deck, Outcome,
 };
@@ -84,7 +84,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
             None => {
                 let deck = Deck::bot();
                 let mut board = Board::new(seed);
-                board.set_loadout(deck.skills, deck.gems);
+                board.set_loadout(deck.skills, deck.passives);
                 board.passives = cfg.gem_passives;
                 sides.push(Side {
                     info: PlayerInfo {
@@ -182,10 +182,10 @@ fn step_bot(sides: &mut [Side], i: usize, dt: f64) {
             lines: board.lines,
             pending_junk: board.pending_garbage,
             over: board.over,
-            redline: board.passive(Skill::Rush),
+            redline: board.passive(Passive::Redline),
         }
     });
-    let (score, over, redline) = (board.score, board.over, board.passive(Skill::Rush));
+    let (score, over, redline) = (board.score, board.over, board.passive(Passive::Redline));
     let me = &mut sides[i];
     me.score = score;
     me.over = over;

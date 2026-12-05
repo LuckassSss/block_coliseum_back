@@ -6,6 +6,9 @@
 //! only puts its effects on the opponent into `outbox`, and whoever runs the match
 //! passes them on with `apply` (see `play_pair` in the tests, and the match room).
 
+use std::sync::OnceLock;
+
+use super::content::{content, Content};
 use super::rng::SplitMix64;
 
 pub const W: usize = 9;
@@ -27,24 +30,6 @@ pub const SHAPES: [&[&str]; 9] = [
 const LINE_SCORE: [i64; 5] = [0, 100, 300, 500, 800];
 pub const ATTACK: [i32; 5] = [0, 0, 1, 2, 4];
 
-const DRILL_BLOCKS: f64 = 4.0;
-const SHIELD_ROWS: f64 = 2.0;
-const QUAKE_COLUMNS: f64 = 3.0;
-const RUSH_TIME: f64 = 3.0;
-const HOOK_ROWS: f64 = 1.0;
-const LIFT_ROWS: f64 = 1.0;
-const FREEZE_TIME: f64 = 1.5;
-const MIRROR_ROWS: f64 = 1.0;
-const BOMB_RADIUS: f64 = 1.0;
-const SET_TIERS: [(usize, f64); 3] = [(9, 1.0), (6, 0.5), (3, 0.25)];
-const PASSIVE_MAX: i32 = 3;
-const GUNMETAL_SCORE: f64 = 0.1;
-const MAGMA_SLOW: f64 = 0.05;
-const REDLINE_FAST: f64 = 0.05;
-const VINE_EVERY: f64 = 20.0;
-const ARCANE_EVERY: i32 = 4;
-const FROSTBITE_EVERY: f64 = 10.0;
-const FROSTBITE_TIME: f64 = 0.3;
 const KICKS: [(i32, i32); 6] = [(0, 0), (-1, 0), (1, 0), (-2, 0), (2, 0), (0, -1)];
 
 /// The 9 skills; by default each shape wears its own, in this order.
@@ -93,6 +78,155 @@ impl Skill {
     }
 }
 
+/// The gem passives, by the id content.json gives them; a gem skin names one. What each
+/// does is code below (look for `Passive::`), its numbers are in `Tuning`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Passive {
+    Gunmetal,
+    Bastion,
+    Magma,
+    Reflection,
+    Redline,
+    Vine,
+    Arcane,
+    Frostbite,
+    Nova,
+}
+
+impl Passive {
+    pub const ALL: [Passive; 9] = [
+        Passive::Gunmetal,
+        Passive::Bastion,
+        Passive::Magma,
+        Passive::Reflection,
+        Passive::Redline,
+        Passive::Vine,
+        Passive::Arcane,
+        Passive::Frostbite,
+        Passive::Nova,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Passive::Gunmetal => "gunmetal",
+            Passive::Bastion => "bastion",
+            Passive::Magma => "magma",
+            Passive::Reflection => "reflection",
+            Passive::Redline => "redline",
+            Passive::Vine => "vine",
+            Passive::Arcane => "arcane",
+            Passive::Frostbite => "frostbite",
+            Passive::Nova => "nova",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Passive> {
+        Passive::ALL.into_iter().find(|k| k.name() == s)
+    }
+}
+
+/// The numbers skills and passives use, read once from content.json (skill_params,
+/// set_tiers, passive_max, passives): the game's Board reads the same ones from its
+/// catalog. Counts (rows thrown back, extra holes...) must be whole numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tuning {
+    pub drill_blocks: f64,
+    pub shield_rows: f64,
+    pub quake_columns: f64,
+    pub rush_secs: f64,
+    pub hook_rows: f64,
+    pub lift_rows: f64,
+    pub freeze_secs: f64,
+    pub mirror_rows: f64,
+    pub bomb_radius: f64,
+    pub set_tiers: Vec<(usize, f64)>,
+    pub passive_max: i32,
+    pub gunmetal_score: f64,
+    pub bastion_holes: i32,
+    pub magma_slow: f64,
+    pub reflection_rows: i32,
+    pub redline_fast: f64,
+    pub vine_every: f64,
+    pub arcane_every: i32,
+    pub frostbite_every: f64,
+    pub frostbite_secs: f64,
+    pub nova_size: i32,
+}
+
+impl Tuning {
+    /// Reads the numbers; the reason when one is missing or not usable. Every skill and
+    /// passive in the content must be one this board has code for, and the other way round.
+    pub fn new(c: &Content) -> Result<Tuning, String> {
+        let names: Vec<&str> = Skill::ALL.iter().map(|s| s.name()).collect();
+        let listed: Vec<&str> = c.skill_params.keys().map(String::as_str).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        if listed != sorted {
+            return Err(format!("skill_params for {listed:?}, the board has {sorted:?}"));
+        }
+        let mut passives: Vec<&str> = Passive::ALL.iter().map(|p| p.name()).collect();
+        passives.sort();
+        let listed: Vec<&str> = c.passives.keys().map(String::as_str).collect();
+        if listed != passives {
+            return Err(format!("passives {listed:?}, the board has {passives:?}"));
+        }
+        let skill = |id: &str, name: &str| -> Result<f64, String> {
+            c.skill_params.get(id).and_then(|p| p.get(name)).copied().filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or(format!("skill {id}: no {name}"))
+        };
+        let passive = |id: &str, name: &str| -> Result<f64, String> {
+            c.passives.get(id).and_then(|p| p.get(name)).copied().filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or(format!("passive {id}: no {name}"))
+        };
+        let count = |id: &str, name: &str| -> Result<i32, String> {
+            let v = passive(id, name)?;
+            if v.fract() != 0.0 || v > 100.0 {
+                return Err(format!("passive {id}: {name} must be a small whole number"));
+            }
+            Ok(v as i32)
+        };
+        let every = |id: &str, name: &str| -> Result<f64, String> {
+            passive(id, name).and_then(|v| if v > 0.0 { Ok(v) } else { Err(format!("passive {id}: {name} must be above 0")) })
+        };
+        if c.set_tiers.windows(2).any(|w| w[0].worn <= w[1].worn) || c.passive_max < 0 {
+            return Err("set_tiers must go from most shapes to fewest; passive_max >= 0".into());
+        }
+        let arcane_every = count("arcane", "every")?;
+        if arcane_every == 0 {
+            return Err("passive arcane: every must be above 0".into());
+        }
+        Ok(Tuning {
+            drill_blocks: skill("drill", "blocks")?,
+            shield_rows: skill("shield", "rows")?,
+            quake_columns: skill("quake", "columns")?,
+            rush_secs: skill("rush", "secs")?,
+            hook_rows: skill("hook", "rows")?,
+            lift_rows: skill("lift", "rows")?,
+            freeze_secs: skill("freeze", "secs")?,
+            mirror_rows: skill("mirror", "rows")?,
+            bomb_radius: skill("bomb", "radius")?,
+            set_tiers: c.set_tiers.iter().map(|t| (t.worn, t.growth)).collect(),
+            passive_max: c.passive_max,
+            gunmetal_score: passive("gunmetal", "score")?,
+            bastion_holes: count("bastion", "holes")?,
+            magma_slow: passive("magma", "slow")?,
+            reflection_rows: count("reflection", "rows")?,
+            redline_fast: passive("redline", "fast")?,
+            vine_every: every("vine", "every")?,
+            arcane_every,
+            frostbite_every: every("frostbite", "every")?,
+            frostbite_secs: passive("frostbite", "secs")?,
+            nova_size: count("nova", "size")?,
+        })
+    }
+}
+
+/// The numbers, from content.json (checked when the server starts).
+pub fn tuning() -> &'static Tuning {
+    static TUNING: OnceLock<Tuning> = OnceLock::new();
+    TUNING.get_or_init(|| Tuning::new(content()).expect("content.json is checked when it loads"))
+}
+
 /// An effect on the opponent's board.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
@@ -107,7 +241,7 @@ pub type Cells = Vec<(i32, i32)>;
 pub struct Board {
     pub grid: Vec<i32>,
     pub outbox: Vec<Effect>,
-    /// The opponent's Redline (Rush gem) pieces on its board; set by whoever runs the match.
+    /// The opponent's Redline pieces on its board; set by whoever runs the match.
     pub remote_redline: i32,
     pub passives: bool,
     bag_rng: SplitMix64,
@@ -133,7 +267,8 @@ pub struct Board {
     pub fired: Vec<(Skill, f64)>,
     pub unlocked: Vec<Skill>,
     pub skills: [Option<Skill>; 9],
-    pub gems: [bool; 9],
+    /// The passive each shape's skin brings.
+    pub shape_passives: [Option<Passive>; 9],
     vine_timer: f64,
     vine_due: i32,
     frost_timer: f64,
@@ -202,7 +337,7 @@ pub fn clear_full_rows(g: &mut [i32]) -> i32 {
 
 /// Strength of a skill fired by a clear of `rows` rows, worn on `worn` shapes.
 pub fn set_power(worn: usize, rows: i32) -> f64 {
-    for (shapes, growth) in SET_TIERS {
+    for &(shapes, growth) in &tuning().set_tiers {
         if worn >= shapes {
             return 1.0 + growth * (rows.max(1) - 1) as f64;
         }
@@ -246,7 +381,7 @@ impl Board {
             fired: Vec::new(),
             unlocked: Skill::ALL.to_vec(),
             skills: Skill::ALL.map(Some),
-            gems: [false; 9],
+            shape_passives: [None; 9],
             vine_timer: 0.0,
             vine_due: 0,
             frost_timer: 0.0,
@@ -262,22 +397,27 @@ impl Board {
         self.lines / 8
     }
 
-    pub fn set_loadout(&mut self, skills: [Option<Skill>; 9], gems: [bool; 9]) {
+    pub fn set_loadout(&mut self, skills: [Option<Skill>; 9], passives: [Option<Passive>; 9]) {
         self.skills = skills;
-        self.gems = gems;
+        self.shape_passives = passives;
     }
 
     fn power(&self, skill: Skill, rows: i32) -> f64 {
         set_power(self.skills.iter().filter(|s| **s == Some(skill)).count(), rows)
     }
 
-    /// How many gem pieces of `skill` sit on this board (up to 3).
-    pub fn passive(&self, skill: Skill) -> i32 {
-        if !self.passives || !self.unlocked.contains(&skill) {
+    /// How many pieces with passive `p` sit on this board (up to passive_max). A piece
+    /// whose skill is locked has no passive.
+    pub fn passive(&self, p: Passive) -> i32 {
+        if !self.passives {
             return 0;
         }
-        let n = self.alive.iter().filter(|&&(_, t)| self.gems[t] && self.skills[t] == Some(skill)).count();
-        (n as i32).min(PASSIVE_MAX)
+        let n = self
+            .alive
+            .iter()
+            .filter(|&&(_, t)| self.shape_passives[t] == Some(p) && self.skills[t].is_some_and(|s| self.unlocked.contains(&s)))
+            .count();
+        (n as i32).min(tuning().passive_max)
     }
 
     fn take(&mut self) -> usize {
@@ -316,9 +456,9 @@ impl Board {
         self.rushed = (self.rushed - delta).max(0.0);
         self.tick_passives(delta);
         self.fall_timer += delta;
-        let mut step = (0.8 - self.level() as f64 * 0.07).max(0.1) * (1.0 + MAGMA_SLOW * self.passive(Skill::Quake) as f64);
+        let mut step = (0.8 - self.level() as f64 * 0.07).max(0.1) * (1.0 + tuning().magma_slow * self.passive(Passive::Magma) as f64);
         if self.remote_redline > 0 {
-            step /= 1.0 + REDLINE_FAST * self.remote_redline as f64;
+            step /= 1.0 + tuning().redline_fast * self.remote_redline as f64;
         }
         if self.fall_timer >= if self.rushed > 0.0 { step / 2.0 } else { step } {
             self.fall_timer = 0.0;
@@ -364,31 +504,33 @@ impl Board {
     }
 
     fn tick_passives(&mut self, delta: f64) {
-        let vine = self.passive(Skill::Hook);
+        let t = tuning();
+        let vine = self.passive(Passive::Vine);
         if vine > 0 {
             self.vine_timer += delta * vine as f64;
-            if self.vine_timer >= VINE_EVERY {
-                self.vine_timer -= VINE_EVERY;
+            if self.vine_timer >= t.vine_every {
+                self.vine_timer -= t.vine_every;
                 self.vine_due += 1;
             }
         }
-        let frost = self.passive(Skill::Freeze);
+        let frost = self.passive(Passive::Frostbite);
         if frost > 0 {
             self.frost_timer += delta * frost as f64;
-            if self.frost_timer >= FROSTBITE_EVERY {
-                self.frost_timer -= FROSTBITE_EVERY;
-                self.outbox.push(Effect::Freeze(FROSTBITE_TIME));
+            if self.frost_timer >= t.frostbite_every {
+                self.frost_timer -= t.frostbite_every;
+                self.outbox.push(Effect::Freeze(t.frostbite_secs));
             }
         }
     }
 
     pub fn receive_garbage(&mut self, rows: i32) {
         self.pending_garbage += rows;
-        let arcane = self.passive(Skill::Lift);
+        let arcane = self.passive(Passive::Arcane);
         if arcane > 0 && rows > 0 {
+            let every = tuning().arcane_every;
             self.arcane_count += rows * arcane;
-            let back = (self.arcane_count / ARCANE_EVERY).min(rows);
-            self.arcane_count -= back * ARCANE_EVERY;
+            let back = (self.arcane_count / every).min(rows);
+            self.arcane_count -= back * every;
             if back > 0 {
                 self.pending_garbage -= back;
                 self.sent += back;
@@ -429,6 +571,7 @@ impl Board {
     }
 
     pub fn fire(&mut self, skill: Skill, p: f64) {
+        let t = tuning();
         self.fired.push((skill, p));
         match skill {
             Skill::Drill => {
@@ -436,14 +579,14 @@ impl Board {
                 let mut n = 0;
                 for y in ty.max(0)..H as i32 {
                     let i = y as usize * W + tx as usize;
-                    if n < roundi(DRILL_BLOCKS * p) && self.grid[i] != 0 {
+                    if n < roundi(t.drill_blocks * p) && self.grid[i] != 0 {
                         self.grid[i] = 0;
                         n += 1;
                     }
                 }
             }
             Skill::Shield => {
-                self.pending_garbage = (self.pending_garbage - roundi(SHIELD_ROWS * p)).max(0);
+                self.pending_garbage = (self.pending_garbage - roundi(t.shield_rows * p)).max(0);
             }
             Skill::Quake => {
                 let mut holes: Vec<(i32, i32)> = (0..W)
@@ -461,7 +604,7 @@ impl Board {
                     .collect();
                 holes.sort();
                 holes.reverse();
-                let take = (W as i32).min(roundi(QUAKE_COLUMNS * p)).max(0) as usize;
+                let take = (W as i32).min(roundi(t.quake_columns * p)).max(0) as usize;
                 for &(h, x) in holes.iter().take(take) {
                     if h == 0 {
                         break;
@@ -480,21 +623,21 @@ impl Board {
                 let cleared = clear_full_rows(&mut self.grid);
                 self.on_clear(cleared);
             }
-            Skill::Mirror => self.mirror = self.mirror.max(roundi(MIRROR_ROWS * p)),
-            Skill::Rush => self.outbox.push(Effect::Rush(RUSH_TIME * p)),
-            Skill::Hook => self.pull_junk(roundi(HOOK_ROWS * p)),
+            Skill::Mirror => self.mirror = self.mirror.max(roundi(t.mirror_rows * p)),
+            Skill::Rush => self.outbox.push(Effect::Rush(t.rush_secs * p)),
+            Skill::Hook => self.pull_junk(roundi(t.hook_rows * p)),
             Skill::Lift => {
-                let rows = roundi(LIFT_ROWS * p).min(self.pending_garbage);
+                let rows = roundi(t.lift_rows * p).min(self.pending_garbage);
                 if rows > 0 {
                     self.pending_garbage -= rows;
                     self.outbox.push(Effect::Junk(rows));
                     self.sent += rows;
                 }
             }
-            Skill::Freeze => self.outbox.push(Effect::Freeze(FREEZE_TIME * p)),
+            Skill::Freeze => self.outbox.push(Effect::Freeze(t.freeze_secs * p)),
             Skill::Bomb => {
                 let (tx, ty) = self.top_block();
-                let r = roundi(BOMB_RADIUS * p) + self.passive(Skill::Bomb);
+                let r = roundi(t.bomb_radius * p) + t.nova_size * self.passive(Passive::Nova);
                 for y in ty - r..=ty + r {
                     for x in tx - r..=tx + r {
                         if x >= 0 && x < W as i32 && y >= 0 && y < H as i32 {
@@ -562,8 +705,8 @@ impl Board {
         self.lines += cleared;
         let n = cleared.min(4) as usize;
         let base = LINE_SCORE[n] * (self.level() as i64 + 1);
-        self.score += (base as f64 * (1.0 + GUNMETAL_SCORE * self.passive(Skill::Drill) as f64)).round() as i64;
-        let mut attack = ATTACK[n] + if n >= 3 { self.passive(Skill::Mirror) } else { 0 };
+        self.score += (base as f64 * (1.0 + tuning().gunmetal_score * self.passive(Passive::Gunmetal) as f64)).round() as i64;
+        let mut attack = ATTACK[n] + if n >= 3 { tuning().reflection_rows * self.passive(Passive::Reflection) } else { 0 };
         let cancel = attack.min(self.pending_garbage);
         self.pending_garbage -= cancel;
         attack -= cancel;
@@ -584,7 +727,7 @@ impl Board {
         }
         self.grid.copy_within(rows * W.., 0);
         let mut holes = vec![self.junk_rng.range_int(0, W as i32 - 1)];
-        for _ in 0..self.passive(Skill::Shield) {
+        for _ in 0..tuning().bastion_holes * self.passive(Passive::Bastion) {
             let free: Vec<i32> = (0..W as i32).filter(|x| !holes.contains(x)).collect();
             holes.push(free[self.junk_rng.range_int(0, free.len() as i32 - 1) as usize]);
         }

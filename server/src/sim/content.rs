@@ -1,13 +1,15 @@
-//! The game's progress rules: skins and prices, stage rewards, unlocks, missions, daily and
-//! main quests. Written by the game's export_content.gd (from `Campaign` and `Board`) into
-//! content.json, so prices and rewards are never typed twice; the game's tests fail when
-//! this copy is out of date. Only the numbers live here: texts and colors stay in the game.
+//! The game's rules as data: skill and gem-passive numbers, the set bonus, skins and prices,
+//! stage rewards, unlocks, missions, daily and main quests. Written by the game's
+//! export_content.gd (from its catalog, godot/content/*.json) into content.json, so nothing
+//! is typed twice; the game's tests fail when this copy is out of date. Only the numbers
+//! live here: texts and colors stay in the game. What skills and passives *do* is code
+//! (board.rs), registered by id; `validate` checks every id here has its code.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use serde::Deserialize;
 
-use super::board::Skill;
+use super::board::{Passive, Skill, Tuning};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -31,14 +33,30 @@ pub struct Skin {
     /// Per shape, for block skins.
     pub price: i64,
     pub currency: Currency,
-    /// A gem skin, with a passive.
-    pub gem: bool,
+    /// The gem passive it brings (a passives id), "" for none.
+    #[serde(default)]
+    pub passive: String,
 }
 
 impl Skin {
     pub fn skill(&self) -> Option<Skill> {
         Skill::from_name(&self.skill)
     }
+
+    pub fn passive(&self) -> Option<Passive> {
+        Passive::from_name(&self.passive)
+    }
+}
+
+/// A mechanic's numbers by name: {"blocks": 4}.
+pub type Params = BTreeMap<String, f64>;
+
+#[derive(Debug, Deserialize)]
+pub struct SetTier {
+    /// Shapes wearing the skill, at least.
+    pub worn: usize,
+    /// Strength added per row cleared beyond the first.
+    pub growth: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,10 +80,11 @@ pub struct Mission {
 pub struct Daily {
     pub stat: String,
     pub target: i64,
-    pub coins: i64,
+    pub reward: Reward,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+/// What one claim pays: coins, gems and skins. The same shape for every kind of reward.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct Reward {
     #[serde(default)]
     pub coins: i64,
@@ -76,6 +95,13 @@ pub struct Reward {
     pub skins: Vec<String>,
 }
 
+impl Reward {
+    /// Both rewards together (paid as one).
+    pub fn plus(&self, o: &Reward) -> Reward {
+        Reward { coins: self.coins + o.coins, gems: self.gems + o.gems, skins: [&self.skins[..], &o.skins[..]].concat() }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Main {
     pub stat: String,
@@ -83,10 +109,11 @@ pub struct Main {
     pub reward: Reward,
 }
 
+/// Every `every` mission claims is a new mission level, which pays `reward`.
 #[derive(Debug, Deserialize)]
-pub struct DailyBonus {
-    pub coins: i64,
-    pub gems: i64,
+pub struct MissionLevel {
+    pub every: i64,
+    pub reward: Reward,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +122,14 @@ pub struct Content {
     pub shapes: usize,
     /// `Board.SKILLS` order.
     pub skills: Vec<String>,
+    /// Each skill's numbers (read through `Tuning`).
+    pub skill_params: BTreeMap<String, Params>,
+    /// The set bonus, biggest first.
+    pub set_tiers: Vec<SetTier>,
+    /// Pieces of one passive that count, at most.
+    pub passive_max: i32,
+    /// Each gem passive's numbers, by id.
+    pub passives: BTreeMap<String, Params>,
     pub skins: BTreeMap<String, Skin>,
     pub default_board: String,
     pub default_look: String,
@@ -104,17 +139,14 @@ pub struct Content {
     /// Skills unlocked from the start, then after each arena's champion in turn.
     pub unlocks: Vec<Vec<String>>,
     pub missions: Vec<Mission>,
-    /// Claiming tier t pays mission_coins[t] and mission_gems[t].
-    pub mission_coins: Vec<i64>,
-    pub mission_gems: Vec<i64>,
-    /// Every this many mission claims is a new level, worth level_gems more.
-    pub missions_per_level: i64,
-    pub level_gems: i64,
+    /// Claiming tier t pays mission_rewards[t].
+    pub mission_rewards: Vec<Reward>,
+    pub mission_level: MissionLevel,
     /// The pool daily quests are picked from, daily_count a day.
     pub daily: Vec<Daily>,
     pub daily_count: usize,
     /// For finishing all of a day's quests.
-    pub daily_bonus: DailyBonus,
+    pub daily_bonus: Reward,
     /// The main quests, done in order.
     pub main: Vec<Main>,
 }
@@ -190,8 +222,8 @@ impl Content {
 
     /// Checks what the server relies on, so a bad export fails the tests, not a player.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != 1 {
-            return Err(format!("version {} (this server reads 1)", self.version));
+        if self.version != 2 {
+            return Err(format!("version {} (this server reads 2)", self.version));
         }
         if self.shapes != super::SLOTS {
             return Err(format!("{} shapes, the board has {}", self.shapes, super::SLOTS));
@@ -210,10 +242,11 @@ impl Content {
             if !s.skill.is_empty() && s.skill().is_none() {
                 return Err(format!("skin {id}: unknown skill {}", s.skill));
             }
-            if s.gem != (s.currency == Currency::Gems) {
-                return Err(format!("skin {id}: gem skins are the ones sold for gems"));
+            if !s.passive.is_empty() && (s.kind != Kind::Block || s.passive().is_none()) {
+                return Err(format!("skin {id}: passive {} (block skins, known passives only)", s.passive));
             }
         }
+        Tuning::new(self)?;
         if self.skin(&self.default_board).map(|s| s.kind) != Some(Kind::Board) {
             return Err(format!("default board {}", self.default_board));
         }
@@ -237,9 +270,14 @@ impl Content {
             return Err("unlocks: every skill once, at most one step per arena".into());
         }
         let tiers = self.missions.iter().map(|m| m.targets.len()).max().unwrap_or(0);
-        if self.mission_coins.len() < tiers || self.mission_gems.len() < tiers || self.missions_per_level <= 0 {
+        if self.mission_rewards.len() < tiers || self.mission_level.every <= 0 {
             return Err("mission rewards: one per tier".into());
         }
+        for (i, r) in self.mission_rewards.iter().enumerate() {
+            self.check_reward(r).map_err(|why| format!("mission tier {i}: {why}"))?;
+        }
+        self.check_reward(&self.mission_level.reward).map_err(|why| format!("mission level: {why}"))?;
+        self.check_reward(&self.daily_bonus).map_err(|why| format!("daily bonus: {why}"))?;
         for m in &self.missions {
             if m.targets.is_empty() || m.targets.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(format!("mission {}: targets must rise", m.stat));
@@ -254,19 +292,29 @@ impl Content {
                     return Err(format!("daily quest {}: unknown skill", q.stat));
                 }
             }
-            if q.target <= 0 || q.coins < 0 {
+            if q.target <= 0 {
                 return Err(format!("daily quest {}", q.stat));
             }
+            self.check_reward(&q.reward).map_err(|why| format!("daily quest {}: {why}", q.stat))?;
         }
         for (n, q) in self.main.iter().enumerate() {
-            if q.target <= 0 || q.reward.coins < 0 || q.reward.gems < 0 {
+            if q.target <= 0 {
                 return Err(format!("main quest {n}"));
             }
-            if let Some(bad) = q.reward.skins.iter().find(|id| self.item(id).is_none()) {
-                return Err(format!("main quest {n}: unknown item {bad}"));
-            }
+            self.check_reward(&q.reward).map_err(|why| format!("main quest {n}: {why}"))?;
         }
         Ok(())
+    }
+
+    /// No negative amounts, and only real items.
+    fn check_reward(&self, r: &Reward) -> Result<(), String> {
+        if r.coins < 0 || r.gems < 0 {
+            return Err("negative amount".into());
+        }
+        match r.skins.iter().find(|id| self.item(id).is_none()) {
+            Some(bad) => Err(format!("unknown item {bad}")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -293,14 +341,49 @@ mod tests {
         assert_eq!(c.stage_pay(9, true), 168, "a champion pays triple: (20 + 36) * 3");
         assert_eq!(c.stage_pay(9, false), 33, "replays pay 20%, rounded down");
         let g = c.skin("glacier").unwrap();
-        assert_eq!((g.kind, g.price, g.currency, g.gem, g.skill()), (Kind::Block, 170, Currency::Coins, false, Some(Skill::Freeze)));
+        assert_eq!((g.kind, g.price, g.currency, g.passive(), g.skill()), (Kind::Block, 170, Currency::Coins, None, Some(Skill::Freeze)));
         let n = c.skin("nova").unwrap();
-        assert_eq!((n.price, n.currency, n.gem), (10, Currency::Gems, true));
+        assert_eq!((n.price, n.currency, n.passive()), (10, Currency::Gems, Some(Passive::Nova)));
         assert_eq!(c.skin("obsidian").map(|s| (s.kind, s.currency)), Some((Kind::Board, Currency::Gems)));
         assert_eq!(c.main[3].reward, Reward { skins: vec!["glacier@7".into()], ..Default::default() });
         assert_eq!(c.main[9].reward.gems, 20);
         assert_eq!((c.daily_bonus.coins, c.daily_bonus.gems, c.daily_count), (100, 10, 3));
+        assert_eq!(c.daily[0].reward, Reward { coins: 100, ..Default::default() });
+        assert_eq!((c.mission_rewards[5].coins, c.mission_rewards[5].gems), (500, 20));
+        assert_eq!((c.mission_level.every, c.mission_level.reward.gems), (5, 20));
         assert_eq!(c.missions[0].targets, [5, 10, 20, 30, 40, 50]);
+    }
+
+    /// The skill and passive numbers are the ones the game's Board used as constants.
+    #[test]
+    fn tuning_has_the_games_numbers() {
+        let t = super::super::board::tuning();
+        assert_eq!((t.drill_blocks, t.shield_rows, t.quake_columns, t.rush_secs, t.freeze_secs), (4.0, 2.0, 3.0, 3.0, 1.5));
+        assert_eq!((t.hook_rows, t.lift_rows, t.mirror_rows, t.bomb_radius), (1.0, 1.0, 1.0, 1.0));
+        assert_eq!(t.set_tiers, vec![(9, 1.0), (6, 0.5), (3, 0.25)]);
+        assert_eq!((t.passive_max, t.bastion_holes, t.reflection_rows, t.arcane_every, t.nova_size), (3, 1, 1, 4, 1));
+        assert_eq!((t.gunmetal_score, t.magma_slow, t.redline_fast), (0.1, 0.05, 0.05));
+        assert_eq!((t.vine_every, t.frostbite_every, t.frostbite_secs), (20.0, 10.0, 0.3));
+    }
+
+    /// Content naming a mechanic the board has no code for, or missing a number one needs,
+    /// is refused.
+    #[test]
+    fn every_mechanic_needs_code_and_numbers() {
+        let fresh = || -> Content { serde_json::from_str(include_str!("content.json")).unwrap() };
+        assert!(fresh().validate().is_ok());
+        let mut c = fresh();
+        c.skill_params.get_mut("drill").unwrap().remove("blocks");
+        assert!(c.validate().unwrap_err().contains("drill"), "a missing number");
+        let mut c = fresh();
+        c.passives.insert("laser".into(), Params::new());
+        assert!(c.validate().unwrap_err().contains("laser"), "a passive without code");
+        let mut c = fresh();
+        c.passives.get_mut("nova").unwrap().insert("size".into(), 1.5);
+        assert!(c.validate().is_err(), "a count must be whole");
+        let mut c = fresh();
+        c.skins.get_mut("glacier").unwrap().passive = "laser".into();
+        assert!(c.validate().unwrap_err().contains("glacier"), "a skin naming an unknown passive");
     }
 
     #[test]
