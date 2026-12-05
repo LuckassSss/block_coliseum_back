@@ -28,6 +28,31 @@ pub mod limits {
     pub const PIECES_PER_SEC: f64 = 8.0;
     /// Reports in one sync request.
     pub const REPORTS_PER_SYNC: usize = 100;
+    /// An uploaded stat is at most this (keeps the sums far from overflowing).
+    pub const IMPORT_STAT_MAX: i64 = 1_000_000_000;
+    /// Days of daily quests an upload is credited with: one per this many matches played...
+    pub const IMPORT_MATCHES_PER_DAY: i64 = 3;
+    /// ...and at most this many.
+    pub const IMPORT_DAYS_MAX: i64 = 90;
+    /// Stage replays (wins beyond `beaten`) an upload is credited with, at most.
+    pub const IMPORT_REPLAYS_MAX: i64 = 100;
+}
+
+/// The phone's local progress (campaign.cfg), as the game uploads it once at the first
+/// sign-in to an empty account. Every number is checked and clamped: see `Profile::import`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Import {
+    pub coins: i64,
+    pub gems: i64,
+    pub beaten: i64,
+    pub main_claimed: i64,
+    pub mission_tiers: BTreeMap<String, i64>,
+    pub stats: BTreeMap<String, i64>,
+    /// Items collected; starter skins may be listed too (they are left out).
+    pub owned: Vec<String>,
+    pub deck: Vec<String>,
+    pub board: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -473,6 +498,208 @@ impl Profile {
         Ok(())
     }
 
+    /// Nothing earned yet, so the phone's local progress may be uploaded (once). Online
+    /// matches (`online_played`) and deck changes with starter skins don't count. Any ledger
+    /// row or applied report leaves a mark here too (coins, an item, a claim or `played`),
+    /// so the database needn't be asked.
+    pub fn importable(&self) -> bool {
+        !self.imported
+            && self.coins == 0
+            && self.gems == 0
+            && self.beaten == 0
+            && self.main_claimed == 0
+            && self.mission_tiers.values().all(|&t| t == 0)
+            && self.owned.is_empty()
+            && self.stats.iter().all(|(k, &v)| k == "online_played" || v == 0)
+    }
+
+    /// Takes the phone's local progress into this empty profile, once, clamping what
+    /// couldn't have been earned: beaten <= stages; stats >= 0 (won >= beaten and
+    /// played >= won are raised); items real, and their skill unlocked unless a main quest
+    /// gives them; quests and mission tiers only while their targets are met; coins and
+    /// gems at most what the stages, quests and missions shown could have paid, plus some
+    /// daily quests and replays, minus what the items owned cost (items that don't fit are
+    /// dropped from the end). Pays the coins and gems as one "import" ledger row.
+    /// Returns the fields that were clamped. `day` picks today's quests again for the new
+    /// unlocks.
+    pub fn import(&mut self, ch: &mut Changes, im: &Import, day: i64) -> Result<Vec<&'static str>, ApiError> {
+        let c = content();
+        if self.imported {
+            return Err(refuse(StatusCode::CONFLICT, "already_imported", "This account already took a phone's progress"));
+        }
+        if !self.importable() {
+            return Err(refuse(StatusCode::CONFLICT, "not_empty", "This account already has progress"));
+        }
+        let mut clamped = Vec::new();
+        let mut note = |changed: bool, field: &'static str| {
+            if changed && !clamped.contains(&field) {
+                clamped.push(field);
+            }
+        };
+
+        self.beaten = im.beaten.clamp(0, c.stages.count as i64) as usize;
+        note(self.beaten as i64 != im.beaten, "beaten");
+
+        let unlocked = c.unlocked_skills(self.beaten);
+        let mut stats = BTreeMap::new();
+        for (k, &v) in &im.stats {
+            let known = ["played", "won", "lines", "sent", "quads", "skills", "best_score", "online_played"].contains(&k.as_str())
+                || k.strip_prefix("skill_").is_some_and(|s| c.skills.iter().any(|n| n == s));
+            if known {
+                stats.insert(k.clone(), v.clamp(0, limits::IMPORT_STAT_MAX));
+            }
+        }
+        let online = self.stat("online_played").max(stats.get("online_played").copied().unwrap_or(0));
+        let won = stats.get("won").copied().unwrap_or(0).max(self.beaten as i64);
+        stats.insert("won".into(), won);
+        let played = stats.get("played").copied().unwrap_or(0).max(won);
+        stats.insert("played".into(), played);
+        if online > 0 {
+            stats.insert("online_played".into(), online);
+        }
+        stats.retain(|_, v| *v > 0);
+        let mut given: BTreeMap<String, i64> = im.stats.iter().filter(|(_, &v)| v != 0).map(|(k, &v)| (k.clone(), v)).collect();
+        if online > 0 {
+            given.insert("online_played".into(), online);
+        }
+        note(stats != given, "stats");
+        self.stats = stats;
+
+        // Items: real, not free, once each; a skill skin only once its skill is unlocked,
+        // unless a main quest gives it.
+        let quest_skins: Vec<&String> = c.main.iter().flat_map(|q| &q.reward.skins).collect();
+        let mut owned: Vec<String> = Vec::new();
+        for id in &im.owned {
+            let Some((skin, _)) = c.item(id) else { continue };
+            let open = skin.skill.is_empty() || unlocked.contains(&skin.skill.as_str()) || quest_skins.contains(&id);
+            if !Self::free(id) && open && !owned.contains(id) {
+                owned.push(id.clone());
+            }
+        }
+        let wanted = im.owned.iter().filter(|id| !Self::free(id)).count();
+        self.owned = owned;
+        note(self.owned.len() != wanted, "owned");
+
+        // Quests, missions, the deck and the balance depend on each other through the items
+        // owned (the "owned" mission, "deck_skills"): repeat until no item is dropped.
+        let (coins, gems) = loop {
+            self.import_deck(im, &mut note);
+            self.main_claimed = 0;
+            while self.main_claimed < (im.main_claimed.max(0) as usize).min(c.main.len()) {
+                let q = &c.main[self.main_claimed];
+                if self.stat(&q.stat) < q.target {
+                    break;
+                }
+                self.main_claimed += 1;
+            }
+            self.mission_tiers.clear();
+            for m in &c.missions {
+                let want = im.mission_tiers.get(&m.stat).copied().unwrap_or(0).clamp(0, m.targets.len() as i64) as usize;
+                let met = m.targets.iter().take_while(|&&t| self.stat(&m.stat) >= t).count();
+                if want.min(met) > 0 {
+                    self.mission_tiers.insert(m.stat.clone(), want.min(met));
+                }
+            }
+            let (earned_c, earned_g) = self.could_have_earned();
+            let reward_skins: Vec<&String> = c.main[..self.main_claimed].iter().flat_map(|q| &q.reward.skins).collect();
+            let cost = |cur: Currency, owned: &[String]| -> i64 {
+                owned
+                    .iter()
+                    .filter(|id| !reward_skins.contains(id))
+                    .filter_map(|id| c.item(id))
+                    .filter(|(s, _)| s.currency == cur)
+                    .map(|(s, _)| s.price)
+                    .sum()
+            };
+            let (spent_c, spent_g) = (cost(Currency::Coins, &self.owned), cost(Currency::Gems, &self.owned));
+            let over = if spent_c > earned_c {
+                Some(Currency::Coins)
+            } else if spent_g > earned_g {
+                Some(Currency::Gems)
+            } else {
+                None
+            };
+            let Some(cur) = over else { break (earned_c - spent_c, earned_g - spent_g) };
+            let last = self
+                .owned
+                .iter()
+                .rposition(|id| !reward_skins.contains(&id) && c.item(id).is_some_and(|(s, _)| s.currency == cur))
+                .expect("something costs that currency");
+            self.owned.remove(last);
+            note(true, "owned");
+        };
+        note(self.main_claimed as i64 != im.main_claimed.max(0), "main_claimed");
+        let tiers: BTreeMap<String, i64> = im.mission_tiers.iter().filter(|(_, &t)| t != 0).map(|(k, &t)| (k.clone(), t)).collect();
+        note(self.mission_tiers.iter().map(|(k, &t)| (k.clone(), t as i64)).collect::<BTreeMap<_, _>>() != tiers, "mission_tiers");
+        let (pay_c, pay_g) = (im.coins.clamp(0, coins), im.gems.clamp(0, gems));
+        note(pay_c != im.coins, "coins");
+        note(pay_g != im.gems, "gems");
+
+        self.pay(ch, "import".into(), pay_c, pay_g);
+        ch.items.extend(self.owned.iter().map(|id| (id.clone(), "import")));
+        self.imported = true;
+        self.daily_date = None; // today's quests for the new unlocks
+        self.refresh_daily(day);
+        Ok(clamped)
+    }
+
+    /// The uploaded deck and board, where owned; Default (and the free board) elsewhere.
+    fn import_deck(&mut self, im: &Import, note: &mut impl FnMut(bool, &'static str)) {
+        let c = content();
+        let fresh = Profile::new();
+        if im.deck.len() == SLOTS && Deck::check(&im.deck).is_ok() {
+            self.deck = im
+                .deck
+                .iter()
+                .enumerate()
+                .map(|(p, look)| if *look == c.default_look || self.owns(&format!("{look}@{p}")) { look.clone() } else { c.default_look.clone() })
+                .collect();
+        } else {
+            self.deck = fresh.deck.clone();
+        }
+        note(self.deck != im.deck, "deck");
+        let board_ok = c.skin(&im.board).map(|s| s.kind) == Some(Kind::Board) && self.owns(&im.board);
+        self.board = if board_ok { im.board.clone() } else { fresh.board };
+        note(self.board != im.board, "board");
+    }
+
+    /// The most coins and gems the progress in this profile could have paid: stage first
+    /// wins, main quests and mission tiers claimed (a main quest's skin counts as its
+    /// price when it isn't owned), plus up to limits::IMPORT_DAYS_MAX days of daily quests
+    /// (one day per IMPORT_MATCHES_PER_DAY matches played) and IMPORT_REPLAYS_MAX replays.
+    fn could_have_earned(&self) -> (i64, i64) {
+        let c = content();
+        let mut coins: i64 = c.stages.rewards[..self.beaten].iter().sum();
+        let mut gems = 0;
+        for q in &c.main[..self.main_claimed] {
+            coins += q.reward.coins;
+            gems += q.reward.gems;
+            for id in q.reward.skins.iter().filter(|id| !self.owns(id)) {
+                let (skin, _) = c.item(id).expect("content.json checks reward items");
+                match skin.currency {
+                    Currency::Coins => coins += skin.price,
+                    Currency::Gems => gems += skin.price,
+                }
+            }
+        }
+        let mut claims = 0;
+        for &tiers in self.mission_tiers.values() {
+            coins += c.mission_coins[..tiers].iter().sum::<i64>();
+            gems += c.mission_gems[..tiers].iter().sum::<i64>();
+            claims += tiers as i64;
+        }
+        gems += claims / c.missions_per_level * c.level_gems;
+        let days = (self.stat("played") / limits::IMPORT_MATCHES_PER_DAY).min(limits::IMPORT_DAYS_MAX);
+        let mut best: Vec<i64> = c.daily.iter().map(|d| d.coins).collect();
+        best.sort_unstable_by(|a, b| b.cmp(a));
+        coins += days * (best.iter().take(c.daily_count).sum::<i64>() + c.daily_bonus.coins);
+        gems += days * c.daily_bonus.gems;
+        let replays = (self.stat("won") - self.beaten as i64).clamp(0, limits::IMPORT_REPLAYS_MAX);
+        let replay_pay = (0..self.beaten).map(|i| c.stage_pay(i, false)).max().unwrap_or(0);
+        coins += replays * replay_pay;
+        (coins, gems)
+    }
+
     /// Everything the game shows, as JSON.
     pub fn view(&self, day: i64, version: i64) -> View {
         let c = content();
@@ -500,6 +727,7 @@ impl Profile {
                 .collect(),
             daily_bonus: self.daily_bonus,
             imported: self.imported,
+            importable: self.importable(),
         }
     }
 }
@@ -539,6 +767,9 @@ pub struct View {
     pub daily: Vec<DailyView>,
     pub daily_bonus: bool,
     pub imported: bool,
+    /// Nothing earned yet and nothing uploaded: POST /v1/profile/import would take the
+    /// phone's progress.
+    pub importable: bool,
 }
 
 #[cfg(test)]
@@ -796,6 +1027,144 @@ mod tests {
         assert_eq!(code(p.set_deck(&skins, "glacier")), "not_owned", "not a board");
         assert_eq!(code(p.set_deck(&skins[..8], "arena")), "bad_deck");
         assert_eq!((p.deck[7].as_str(), p.board.as_str()), ("glacier", "arena"));
+    }
+
+    fn deck(slots: &[(usize, &str)]) -> Vec<String> {
+        let mut d = vec!["default".to_string(); 9];
+        for &(p, look) in slots {
+            d[p] = look.into();
+        }
+        d
+    }
+
+    /// A real player's save after 12 stages and a month of play.
+    fn honest() -> Import {
+        Import {
+            coins: 500,
+            gems: 20,
+            beaten: 12,
+            main_claimed: 5,
+            mission_tiers: BTreeMap::from([("beaten".into(), 2), ("lines".into(), 2)]),
+            stats: BTreeMap::from([
+                ("played".into(), 30),
+                ("won".into(), 15),
+                ("lines".into(), 600),
+                ("skills".into(), 80),
+                ("skill_drill".into(), 80),
+                ("sent".into(), 100),
+                ("quads".into(), 5),
+                ("best_score".into(), 9000),
+            ]),
+            owned: vec!["drill@0".into(), "glacier@7".into(), "aegis@0".into(), "midnight".into()],
+            deck: deck(&[(0, "aegis"), (3, "drill"), (7, "glacier")]),
+            board: "midnight".into(),
+        }
+    }
+
+    #[test]
+    fn importable_means_nothing_earned() {
+        let mut p = Profile::new();
+        assert!(p.importable());
+        p.stats.insert("online_played".into(), 3);
+        p.deck[0] = "drill".into();
+        assert!(p.importable(), "online matches and a starter deck don't count");
+        for change in [
+            |p: &mut Profile| p.coins = 1,
+            |p: &mut Profile| p.beaten = 1,
+            |p: &mut Profile| p.owned.push("midnight".into()),
+            |p: &mut Profile| _ = p.stats.insert("played".into(), 1),
+            |p: &mut Profile| _ = p.mission_tiers.insert("lines".into(), 1),
+            |p: &mut Profile| p.imported = true,
+        ] {
+            let mut q = p.clone();
+            change(&mut q);
+            assert!(!q.importable(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn an_honest_save_comes_over_whole() {
+        let mut p = Profile::new();
+        p.stats.insert("online_played".into(), 2);
+        p.refresh_daily(DAY);
+        let mut ch = Changes::default();
+        let im = honest();
+        assert_eq!(p.import(&mut ch, &im, DAY).map_err(|e| e.code()), Ok(vec![]), "nothing clamped");
+        assert_eq!((p.coins, p.gems, p.beaten, p.main_claimed), (500, 20, 12, 5));
+        assert_eq!(p.mission_tiers, BTreeMap::from([("beaten".into(), 2), ("lines".into(), 2)]));
+        assert_eq!((p.stats["lines"], p.stats["online_played"]), (600, 2), "online matches kept");
+        assert_eq!(p.owned, ["glacier@7", "aegis@0", "midnight"], "the starter skin isn't stored");
+        assert_eq!((p.deck.clone(), p.board.as_str()), (im.deck.clone(), "midnight"));
+        assert_eq!(ch.ledger, [Entry { reason: "import".into(), coins: 500, gems: 20, coins_after: 500, gems_after: 20 }]);
+        assert!(ch.items.iter().all(|(_, s)| *s == "import") && ch.items.len() == 3);
+        assert!(p.imported && !p.importable());
+        let c = content();
+        assert_eq!(p.daily.iter().map(|q| q.i).collect::<Vec<_>>(), pick_daily(c, DAY, 12), "quests picked again for 12 stages");
+        assert_eq!(code(p.import(&mut Changes::default(), &im, DAY).map(|_| ())), "already_imported", "once");
+    }
+
+    #[test]
+    fn an_account_with_progress_keeps_it() {
+        let mut p = Profile::new();
+        p.refresh_daily(DAY);
+        p.apply_report(&mut Changes::default(), &report(0, false)).unwrap();
+        let before = p.clone();
+        assert_eq!(code(p.import(&mut Changes::default(), &honest(), DAY).map(|_| ())), "not_empty");
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_edited_save_is_clamped() {
+        let mut p = Profile::new();
+        let mut ch = Changes::default();
+        let im = Import {
+            coins: 1_000_000,
+            gems: -5,
+            beaten: 99,
+            main_claimed: 40,
+            mission_tiers: BTreeMap::from([("lines".into(), 9), ("jumps".into(), 1)]),
+            stats: BTreeMap::from([("lines".into(), i64::MAX), ("sent".into(), -7), ("cheats".into(), 1)]),
+            owned: vec!["glacier@9".into(), "laser@1".into(), "glacier@7".into(), "glacier@7".into()],
+            deck: deck(&[(1, "glacier")]),
+            board: "nowhere".into(),
+        };
+        let clamped = p.import(&mut ch, &im, DAY).unwrap();
+        for f in ["beaten", "main_claimed", "mission_tiers", "stats", "owned", "deck", "board", "coins", "gems"] {
+            assert!(clamped.contains(&f), "{f} clamped: {clamped:?}");
+        }
+        assert_eq!(p.beaten, 50);
+        assert_eq!((p.stats["lines"], p.stats.get("sent"), p.stats.get("cheats")), (limits::IMPORT_STAT_MAX, None, None));
+        assert_eq!((p.stats["won"], p.stats["played"]), (50, 50), "50 stages need 50 wins");
+        assert_eq!(p.mission_tiers.get("lines"), Some(&4), "all 4 tiers met");
+        assert_eq!(p.owned, ["glacier@7"], "real items, once");
+        assert_eq!(p.deck, Profile::new().deck, "glacier isn't owned on shape 1");
+        assert_eq!(p.board, "arena");
+        let c = content();
+        // Main quests stop at "deck_skills" (no skill in the deck), so 1 is claimed.
+        assert_eq!(p.main_claimed, 1);
+        let days = 50 / limits::IMPORT_MATCHES_PER_DAY;
+        // Stages, main quest 0, the 4 lines tiers, 16 days of daily quests, minus glacier.
+        let coins = c.stages.rewards.iter().sum::<i64>() + 50 + (50 + 100 + 200 + 300) + days * (120 + 100 + 100 + 100) - 170;
+        assert_eq!(p.coins, coins);
+        assert_eq!(p.gems, 0, "negative clamped to 0");
+    }
+
+    #[test]
+    fn items_that_cost_more_than_was_earned_are_dropped() {
+        let mut p = Profile::new();
+        let mut ch = Changes::default();
+        let im = Import {
+            beaten: 2, // 20 + 24 coins; 2 matches are no day of daily quests
+            owned: vec!["glacier@7".into(), "midnight".into()],
+            deck: deck(&[(7, "glacier")]),
+            board: "midnight".into(),
+            ..Import::default()
+        };
+        p.import(&mut ch, &im, DAY).unwrap();
+        assert!(p.owned.is_empty(), "neither fits in 44 coins: {:?}", p.owned);
+        assert_eq!((p.deck.clone(), p.board.as_str(), p.coins), (Profile::new().deck, "arena", 0));
+        assert!(ch.ledger.is_empty() && ch.items.is_empty());
+        assert!(p.imported, "an upload that pays nothing still counts");
     }
 
     #[test]

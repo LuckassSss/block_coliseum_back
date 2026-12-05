@@ -10,6 +10,10 @@
 //! POST /v1/missions/claim           {stat, tier} -> {profile, paid}
 //! POST /v1/shop/buy                 {item} -> {profile, paid}
 //! PUT  /v1/deck                     {skins, board} -> {profile}
+//! POST /v1/profile/import           {Import} -> {profile, paid, clamped: [field]}
+//!
+//! Import takes the phone's local progress into an empty account, once (409 not_empty or
+//! already_imported otherwise), clamping what couldn't have been earned.
 //!
 //! A claim names what it claims (main quest n, mission tier), so a claim sent again after
 //! a lost answer gets 409 already_claimed instead of claiming the next one.
@@ -29,7 +33,7 @@ use serde_json::{json, Value};
 use sqlx::{types::Json as Jsonb, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{limits, today, Changes, DailyQuest, Profile, Report};
+use super::{limits, today, Changes, DailyQuest, Import, Profile, Report};
 use crate::api::{signed_in_player, ApiError};
 
 pub fn router(db: PgPool) -> Router {
@@ -42,6 +46,7 @@ pub fn router(db: PgPool) -> Router {
         .route("/v1/missions/claim", post(claim_mission))
         .route("/v1/shop/buy", post(buy))
         .route("/v1/deck", put(set_deck))
+        .route("/v1/profile/import", post(import))
         .with_state(db)
 }
 
@@ -109,7 +114,8 @@ async fn save(tx: &mut Transaction<'_, Postgres>, player: Uuid, p: &Profile, ch:
     let version: i64 = sqlx::query_scalar(
         "UPDATE profiles SET coins = $2, gems = $3, beaten = $4, main_claimed = $5, mission_tiers = $6,
                 stats = $7, deck = $8, board_skin = $9, daily_date = $10::date, daily = $11,
-                daily_bonus = $12, version = version + 1, updated_at = now()
+                daily_bonus = $12, imported_at = CASE WHEN $13 THEN COALESCE(imported_at, now()) END,
+                version = version + 1, updated_at = now()
          WHERE player_id = $1 RETURNING version",
     )
     .bind(player)
@@ -124,6 +130,7 @@ async fn save(tx: &mut Transaction<'_, Postgres>, player: Uuid, p: &Profile, ch:
     .bind(&p.daily_date)
     .bind(Jsonb(&p.daily))
     .bind(p.daily_bonus)
+    .bind(p.imported)
     .fetch_one(&mut **tx)
     .await?;
     for e in &ch.ledger {
@@ -336,6 +343,22 @@ async fn set_deck(
     let d = body(b)?;
     let Json(mut v) = change(&db, &headers, |p, _| p.set_deck(&d.skins, &d.board)).await?;
     v.as_object_mut().map(|o| o.remove("paid"));
+    Ok(Json(v))
+}
+
+async fn import(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+    b: Result<Json<Import>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let im = body(b)?;
+    let mut clamped = Vec::new();
+    let Json(mut v) = change(&db, &headers, |p, ch| {
+        clamped = p.import(ch, &im, today())?;
+        Ok(())
+    })
+    .await?;
+    v["clamped"] = json!(clamped);
     Ok(Json(v))
 }
 
