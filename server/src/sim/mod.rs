@@ -101,10 +101,11 @@ mod tests {
             }
         }
         while frames < 225_000 && if both { !(a.over && c.over) } else { !(a.over || c.over) } {
+            // The game's boards read each other's Redline pieces as they update.
             a.remote_redline = c.passive(Passive::Redline);
-            c.remote_redline = a.passive(Passive::Redline);
             a.update(0.016);
             pass(a, c);
+            c.remote_redline = a.passive(Passive::Redline);
             c.update(0.016);
             pass(c, a);
             ba.update(a, 0.016);
@@ -148,6 +149,61 @@ mod tests {
         let (mut ba, mut bc) = (Bot::new(0.15, 0.05, 3), Bot::new(0.3, 0.1, 4));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, true);
         assert_eq!(summary(f, &a, &c), [9884, 53326, 4044, 80, 17, 5, 2, 214, 66], "freeze set + gems vs lift set");
+    }
+
+    /// Parity over every mechanic: the same lines as test.gd in the game (SKILL_PARITY,
+    /// PASSIVE_PARITY). Board A wears one skill on all 9 shapes (for a passive: its gem
+    /// skin on all 9), board C the bots' deck; seed 11, until one board tops out. "none":
+    /// no skill on A. A new skill or passive needs its line here and there.
+    #[test]
+    fn every_mechanic_as_the_game() {
+        const SKILLS: &[(&str, [i64; 9])] = &[
+            ("none", [10638, 53464, 51960, 80, 77, 7, 14, 178, 218]),
+            ("drill", [20560, 66962, 180252, 89, 154, 6, 24, 371, 427]),
+            ("shield", [10902, 49452, 55182, 77, 80, 6, 14, 188, 224]),
+            ("quake", [10266, 50236, 52912, 76, 79, 10, 14, 177, 208]),
+            ("mirror", [7808, 31270, 40252, 59, 63, 14, 18, 133, 162]),
+            ("rush", [10638, 53464, 51370, 80, 77, 7, 14, 178, 218]),
+            ("hook", [12324, 61940, 77788, 86, 97, 12, 22, 211, 250]),
+            ("lift", [10434, 48066, 55840, 76, 79, 9, 17, 173, 214]),
+            ("freeze", [9714, 44492, 18320, 74, 40, 4, 12, 178, 113]),
+            ("bomb", [11649, 34346, 59044, 60, 82, 4, 16, 211, 242]),
+        ];
+        const PASSIVES: &[(&str, [i64; 9])] = &[
+            ("gunmetal", [20560, 84492, 180252, 89, 154, 6, 24, 371, 427]),
+            ("bastion", [6348, 15228, 21546, 40, 46, 1, 10, 109, 130]),
+            ("magma", [10280, 53370, 52912, 79, 79, 10, 14, 176, 208]),
+            ("reflection", [7188, 25824, 36380, 52, 60, 17, 16, 120, 147]),
+            ("redline", [10727, 53456, 53242, 80, 79, 7, 14, 179, 221]),
+            ("vine", [10683, 38290, 55086, 67, 80, 4, 14, 181, 224]),
+            ("arcane", [12032, 57828, 97000, 82, 104, 33, 30, 206, 243]),
+            ("frostbite", [7140, 25482, 9866, 51, 26, 7, 8, 138, 72]),
+            ("nova", [20846, 75378, 179522, 94, 154, 8, 23, 386, 427]),
+        ];
+        fn play(skill: Option<Skill>, passive: Option<Passive>) -> [i64; 9] {
+            let mut a = Board::new(11);
+            let mut c = Board::new(11);
+            a.set_loadout([skill; 9], [passive; 9]);
+            let bots = Deck::bot();
+            c.set_loadout(bots.skills, bots.passives);
+            let (mut ba, mut bc) = (Bot::new(0.18, 0.04, 1), Bot::new(0.18, 0.04, 2));
+            let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, false);
+            summary(f, &a, &c)
+        }
+        let line = |table: &[(&str, [i64; 9])], id: &str| table.iter().find(|l| l.0 == id).map(|l| l.1);
+        let none = play(None, None);
+        assert_eq!(Some(none), line(SKILLS, "none"), "no skill");
+        for skill in Skill::ALL {
+            let got = play(Some(skill), None);
+            assert_eq!(Some(got), line(SKILLS, skill.name()), "{} set", skill.name());
+            assert_ne!(got, none, "{} changes the match", skill.name());
+        }
+        for passive in Passive::ALL {
+            let skin = content().skins.values().find(|s| s.passive() == Some(passive)).expect("a gem skin brings it");
+            let got = play(skin.skill(), Some(passive));
+            assert_eq!(Some(got), line(PASSIVES, passive.name()), "{} gems", passive.name());
+            assert_ne!(Some(got), line(SKILLS, &skin.skill), "{} changes the match", passive.name());
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! One player's board: the rules of the game's `Board` (tetris_coliseum godot/board.gd),
 //! line for line, so a match plays the same here as on the phone. Keep the two in step:
-//! a change to the rules goes into both, and `tests::same_match_as_the_game` checks it.
+//! a change to the rules goes into both, and `tests::same_match_as_the_game` and
+//! `tests::every_mechanic_as_the_game` check it. A new skill or passive: a variant in
+//! `Skill` or `Passive`, its code in `fire` or where it works, its numbers in `Tuning`.
 //!
 //! One difference: the game's offline boards change each other directly. Here a board
 //! only puts its effects on the opponent into `outbox`, and whoever runs the match
