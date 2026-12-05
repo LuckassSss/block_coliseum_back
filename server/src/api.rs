@@ -5,6 +5,7 @@
 //! POST   /v1/account/login     {login, password} -> 200 Session | 404 no_account | 401 wrong_password
 //! POST   /v1/account/logout    Bearer token -> 204 (ends this session)
 //! DELETE /v1/account           Bearer token -> 204 (deletes the account and all its sessions)
+//! GET    /v1/match/ws          Bearer token -> WebSocket for online 1 vs 1 (play/protocol.rs)
 //!
 //! Session: {token, login, expires_at (unix seconds)}. The token is sent back as
 //! `Authorization: Bearer <token>`; the database keeps only its SHA-256 hash.
@@ -30,17 +31,18 @@ pub const MAX_PASSWORD: usize = 72; // bytes: bcrypt ignores anything after the 
 const BCRYPT_COST: u32 = 12; // ~0.25 s per hash: slow for password guessing, fine for sign-in
 const SESSION_DAYS: i32 = 30; // after that the player signs in again
 
-pub fn router(db: PgPool) -> Router {
+pub fn router(db: PgPool, lobby: std::sync::Arc<crate::play::Lobby>) -> Router {
     Router::new()
         .route("/healthcheck", get(health))
         .route("/v1/account/register", post(register))
         .route("/v1/account/login", post(login))
         .route("/v1/account/logout", post(logout))
         .route("/v1/account", delete(delete_account))
+        .with_state(db.clone())
+        .merge(crate::play::router(db, lobby))
         // The delete-account web page (pp_docs, on GitHub Pages) calls the API from a browser.
         // Allowing every origin is safe: sign-in uses a Bearer token, never cookies.
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
-        .with_state(db)
 }
 
 #[derive(Deserialize)]
@@ -194,6 +196,20 @@ async fn signed_in_player(db: &PgPool, headers: &HeaderMap) -> Result<Uuid, ApiE
         .fetch_optional(db)
         .await?
         .ok_or_else(expired)
+}
+
+/// The signed-in player's id and login, for the match WebSocket.
+pub async fn session_player(db: &PgPool, headers: &HeaderMap) -> Result<(Uuid, String), ApiError> {
+    let expired = || ApiError::new(StatusCode::UNAUTHORIZED, "signed_out", "Please sign in again");
+    let token = bearer(headers).ok_or_else(expired)?;
+    sqlx::query_as(
+        "SELECT p.id, p.login FROM sessions s JOIN players p ON p.id = s.player_id
+         WHERE s.token_hash = $1 AND s.expires_at > now()",
+    )
+    .bind(token_hash(token))
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(expired)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

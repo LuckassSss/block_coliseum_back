@@ -1,5 +1,6 @@
 # Block Coliseum backend: game server (Rust) + PostgreSQL, and Caddy for HTTPS on the real server.
-# Local: cp .env.example .env && docker compose up -d     (game connects to http://127.0.0.1:7350)
+# Local: cp .env.example .env && docker compose up -d     (game connects to http://127.0.0.1:7350,
+#        online matches to ws://127.0.0.1:7350/v1/match/ws)
 # Server: sudo ./install.sh                                (writes .env with COMPOSE_PROFILES=prod)
 
 x-logging: &logging
@@ -39,9 +40,17 @@ services:
       # old Nakama server, and the Rust server imported its accounts from it.
       DATABASE_URL: "postgres://nakama:${POSTGRES_PASSWORD}@postgres:5432/nakama"
       RUST_LOG: info
+      # Online 1 vs 1 (server/src/play/mod.rs). Set them in .env; these are the defaults.
+      ENABLE_BOT_MATCHMAKING: ${ENABLE_BOT_MATCHMAKING:-true} # false: wait for a second player
+      BOT_STAGE: ${BOT_STAGE:-10}                             # the bot plays like this campaign stage, 1..50
+      BOT_DELAY_MS: ${BOT_DELAY_MS:-1500}                     # "searching" time before the bot joins
+      ONLINE_GEM_PASSIVES: ${ONLINE_GEM_PASSIVES:-false}      # gem skins' passives online (off for now)
+      MATCH_MAX_SECS: ${MATCH_MAX_SECS:-600}                  # then the higher score wins
+      MATCH_SPEED: ${MATCH_SPEED:-1}                          # debug only: boards run faster (keep 1 on the server)
     # Only on 127.0.0.1: the internet reaches the server through Caddy (HTTPS) only.
+    # BIND_ADDR=0.0.0.0 in .env opens it to your Wi-Fi, for a phone testing against your computer.
     ports:
-      - "127.0.0.1:7350:7350"
+      - "${BIND_ADDR:-127.0.0.1}:7350:7350"
     healthcheck:
       test: ["CMD", "/block_server", "healthcheck"]
       interval: 10s

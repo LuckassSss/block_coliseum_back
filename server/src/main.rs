@@ -1,9 +1,12 @@
-//! Block Coliseum game server: player accounts (login + password) over a JSON HTTP API.
+//! Block Coliseum game server: player accounts (login + password) over a JSON HTTP API,
+//! and online 1 vs 1 matches over a WebSocket (play/).
 //! Configuration comes from the environment: DATABASE_URL (required), PORT (default 7350),
-//! RUST_LOG (default "info").
+//! RUST_LOG (default "info"), and the match settings listed in play/mod.rs.
 //! `block_server healthcheck` asks the running server whether it is healthy (for Docker).
 
 mod api;
+mod play;
+mod sim;
 
 use std::{
     io::{IsTerminal, Read, Write},
@@ -38,10 +41,14 @@ async fn main() {
     sqlx::migrate!().run(&db).await.expect("database migration failed");
     tokio::spawn(api::remove_expired_sessions(db.clone()));
 
+    let cfg = play::Config::from_env();
+    tracing::info!(?cfg, "match settings");
+    let lobby = play::Lobby::new(cfg);
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port()));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("can't open the port");
     tracing::info!("listening on {addr}");
-    axum::serve(listener, api::router(db))
+    axum::serve(listener, api::router(db, lobby))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server failed");
