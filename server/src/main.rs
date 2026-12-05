@@ -30,6 +30,7 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_ansi(std::io::stdout().is_terminal()) // plain text in docker compose logs
         .init();
+    sim::content(); // reads and checks the game's rules now, not on the first request
 
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
     let db = PgPoolOptions::new()

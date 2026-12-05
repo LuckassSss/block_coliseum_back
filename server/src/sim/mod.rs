@@ -1,47 +1,18 @@
 //! The game's rules in Rust: the seeded random generator, the board and the bot, ported
 //! from the game (tetris_coliseum godot/rng.gd, board.gd, bot.gd). The server's bot plays
-//! with them; later they can check what players report.
+//! with them; later they can check what players report. `content` holds the progress
+//! rules (prices, rewards, quests), exported from the game.
 
 pub mod board;
 pub mod bot;
+#[allow(dead_code)] // the progress endpoints (next step) use the rest
+pub mod content;
 pub mod rng;
 
-use std::{collections::HashMap, sync::OnceLock};
-
 use board::Skill;
-use serde::Deserialize;
+pub use content::content;
 
 pub const SLOTS: usize = board::SHAPES.len();
-
-/// Can one skin be worn on several shapes? `Loadout.ALLOW_DUPLICATE_SKINS` in the game.
-pub const ALLOW_DUPLICATE_SKINS: bool = true;
-pub const DEFAULT_LOOK: &str = "default";
-
-#[derive(Deserialize)]
-struct SkinInfo {
-    skill: String,
-    gem: bool,
-}
-
-/// The block skins: look id -> (skill, gem). Written by the game's export_skins.gd from
-/// `Campaign.SKINS`, so the two can't drift apart unnoticed (test_match.gd checks it).
-fn skins() -> &'static HashMap<String, (Option<Skill>, bool)> {
-    static TABLE: OnceLock<HashMap<String, (Option<Skill>, bool)>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let raw: HashMap<String, SkinInfo> =
-            serde_json::from_str(include_str!("skins.json")).expect("skins.json is valid");
-        raw.into_iter()
-            .map(|(look, s)| {
-                let skill = if s.skill.is_empty() {
-                    None
-                } else {
-                    Some(Skill::from_name(&s.skill).unwrap_or_else(|| panic!("unknown skill {}", s.skill)))
-                };
-                (look, (skill, s.gem))
-            })
-            .collect()
-    })
-}
 
 /// A checked deck: what each of the 9 shapes fires, and whether its skin is a gem skin.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,23 +23,24 @@ pub struct Deck {
 }
 
 impl Deck {
-    /// Checks a deck the way the game's `Loadout.validate` does, except ownership: what a
-    /// player owns is still kept on the phone only. Returns the reason when it is refused.
+    /// Checks a deck the way the game's `Loadout.validate` does, except ownership (the
+    /// caller checks that against the player's items). Returns the reason when it is refused.
     pub fn check(looks: &[String]) -> Result<Deck, String> {
         if looks.len() != SLOTS {
             return Err(format!("A deck has {SLOTS} skins, not {}", looks.len()));
         }
         let mut skills = [None; SLOTS];
         let mut gems = [false; SLOTS];
+        let c = content();
         for (p, look) in looks.iter().enumerate() {
-            let Some(&(skill, gem)) = skins().get(look) else {
+            let Some(skin) = c.block(look) else {
                 return Err(format!("Unknown block skin: {look}"));
             };
-            if !ALLOW_DUPLICATE_SKINS && look != DEFAULT_LOOK && looks[..p].contains(look) {
+            if !c.allow_duplicate_skins && *look != c.default_look && looks[..p].contains(look) {
                 return Err(format!("{look} is in the deck twice"));
             }
-            skills[p] = skill;
-            gems[p] = gem;
+            skills[p] = skin.skill();
+            gems[p] = skin.gem;
         }
         Ok(Deck { looks: looks.to_vec(), skills, gems })
     }
@@ -302,6 +274,5 @@ mod tests {
         bad[4] = "nope".into();
         assert!(Deck::check(&bad).is_err());
         assert_eq!(Deck::bot().skills, Skill::ALL.map(Some));
-        assert_eq!(skins().len(), 28, "Default + 9 skills x 3 looks");
     }
 }

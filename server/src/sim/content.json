@@ -1,0 +1,545 @@
+{
+  "allow_duplicate_skins": true,
+  "daily": [
+    {
+      "coins": 100,
+      "stat": "won",
+      "target": 2
+    },
+    {
+      "coins": 60,
+      "stat": "played",
+      "target": 3
+    },
+    {
+      "coins": 80,
+      "stat": "lines",
+      "target": 30
+    },
+    {
+      "coins": 80,
+      "stat": "sent",
+      "target": 8
+    },
+    {
+      "coins": 80,
+      "stat": "skills",
+      "target": 15
+    },
+    {
+      "coins": 100,
+      "stat": "skill_freeze",
+      "target": 3
+    },
+    {
+      "coins": 100,
+      "stat": "skill_shield",
+      "target": 3
+    },
+    {
+      "coins": 100,
+      "stat": "skill_quake",
+      "target": 2
+    },
+    {
+      "coins": 120,
+      "stat": "quads",
+      "target": 1
+    },
+    {
+      "coins": 100,
+      "stat": "best_score",
+      "target": 3000
+    }
+  ],
+  "daily_bonus": {
+    "coins": 100,
+    "gems": 10
+  },
+  "daily_count": 3,
+  "default_board": "arena",
+  "default_look": "default",
+  "level_gems": 20,
+  "main": [
+    {
+      "reward": {
+        "coins": 50
+      },
+      "stat": "beaten",
+      "target": 1
+    },
+    {
+      "reward": {
+        "gems": 5
+      },
+      "stat": "deck_skills",
+      "target": 1
+    },
+    {
+      "reward": {
+        "coins": 100
+      },
+      "stat": "lines",
+      "target": 50
+    },
+    {
+      "reward": {
+        "skins": [
+          "glacier@7"
+        ]
+      },
+      "stat": "skills",
+      "target": 10
+    },
+    {
+      "reward": {
+        "coins": 150,
+        "gems": 5
+      },
+      "stat": "beaten",
+      "target": 5
+    },
+    {
+      "reward": {
+        "skins": [
+          "diamond_bit@0"
+        ]
+      },
+      "stat": "quads",
+      "target": 1
+    },
+    {
+      "reward": {
+        "gems": 10
+      },
+      "stat": "sent",
+      "target": 30
+    },
+    {
+      "reward": {
+        "skins": [
+          "midnight"
+        ]
+      },
+      "stat": "online_played",
+      "target": 1
+    },
+    {
+      "reward": {
+        "coins": 300
+      },
+      "stat": "won",
+      "target": 10
+    },
+    {
+      "reward": {
+        "gems": 20,
+        "skins": [
+          "frostbite@7"
+        ]
+      },
+      "stat": "beaten",
+      "target": 10
+    }
+  ],
+  "mission_coins": [
+    50,
+    100,
+    200,
+    300,
+    400,
+    500
+  ],
+  "mission_gems": [
+    5,
+    5,
+    10,
+    10,
+    15,
+    20
+  ],
+  "missions": [
+    {
+      "stat": "beaten",
+      "targets": [
+        5,
+        10,
+        20,
+        30,
+        40,
+        50
+      ]
+    },
+    {
+      "stat": "lines",
+      "targets": [
+        100,
+        500,
+        2000,
+        5000
+      ]
+    },
+    {
+      "stat": "skills",
+      "targets": [
+        50,
+        300,
+        1500
+      ]
+    },
+    {
+      "stat": "sent",
+      "targets": [
+        50,
+        200,
+        1000
+      ]
+    },
+    {
+      "stat": "played",
+      "targets": [
+        10,
+        50,
+        200
+      ]
+    },
+    {
+      "stat": "owned",
+      "targets": [
+        3,
+        6,
+        10
+      ]
+    }
+  ],
+  "missions_per_level": 5,
+  "shapes": 9,
+  "skills": [
+    "drill",
+    "shield",
+    "quake",
+    "mirror",
+    "rush",
+    "hook",
+    "lift",
+    "freeze",
+    "bomb"
+  ],
+  "skins": {
+    "aegis": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 100,
+      "skill": "shield"
+    },
+    "afterburn": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 170,
+      "skill": "rush"
+    },
+    "anchor": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 100,
+      "skill": "hook"
+    },
+    "arcane": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 8,
+      "skill": "lift"
+    },
+    "arena": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "board",
+      "price": 0,
+      "skill": ""
+    },
+    "bastion": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 6,
+      "skill": "shield"
+    },
+    "bedrock": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 130,
+      "skill": "quake"
+    },
+    "bomb": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "bomb"
+    },
+    "default": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 0,
+      "skill": ""
+    },
+    "diamond_bit": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 130,
+      "skill": "drill"
+    },
+    "drill": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "drill"
+    },
+    "freeze": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "freeze"
+    },
+    "frostbite": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 10,
+      "skill": "freeze"
+    },
+    "fuse": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 170,
+      "skill": "bomb"
+    },
+    "glacier": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 170,
+      "skill": "freeze"
+    },
+    "gunmetal": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 8,
+      "skill": "drill"
+    },
+    "hook": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "hook"
+    },
+    "lift": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "lift"
+    },
+    "magma": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 8,
+      "skill": "quake"
+    },
+    "marble": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "board",
+      "price": 1500,
+      "skill": ""
+    },
+    "midnight": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "board",
+      "price": 300,
+      "skill": ""
+    },
+    "mirror": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "mirror"
+    },
+    "nova": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 10,
+      "skill": "bomb"
+    },
+    "obsidian": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "board",
+      "price": 50,
+      "skill": ""
+    },
+    "prism": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 130,
+      "skill": "mirror"
+    },
+    "quake": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "quake"
+    },
+    "redline": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 10,
+      "skill": "rush"
+    },
+    "reflection": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 8,
+      "skill": "mirror"
+    },
+    "rush": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "rush"
+    },
+    "sand": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "board",
+      "price": 700,
+      "skill": ""
+    },
+    "shield": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 60,
+      "skill": "shield"
+    },
+    "updraft": {
+      "currency": "coins",
+      "gem": false,
+      "kind": "block",
+      "price": 130,
+      "skill": "lift"
+    },
+    "vine": {
+      "currency": "gems",
+      "gem": true,
+      "kind": "block",
+      "price": 6,
+      "skill": "hook"
+    }
+  },
+  "stages": {
+    "count": 50,
+    "per_arena": 10,
+    "replay_share": 0.2,
+    "rewards": [
+      20,
+      24,
+      28,
+      32,
+      36,
+      40,
+      44,
+      48,
+      52,
+      168,
+      60,
+      64,
+      68,
+      72,
+      76,
+      80,
+      84,
+      88,
+      92,
+      288,
+      100,
+      104,
+      108,
+      112,
+      116,
+      120,
+      124,
+      128,
+      132,
+      408,
+      140,
+      144,
+      148,
+      152,
+      156,
+      160,
+      164,
+      168,
+      172,
+      528,
+      180,
+      184,
+      188,
+      192,
+      196,
+      200,
+      204,
+      208,
+      212,
+      648
+    ]
+  },
+  "starter_skins": [
+    "default",
+    "drill",
+    "freeze"
+  ],
+  "unlocks": [
+    [
+      "drill",
+      "freeze"
+    ],
+    [
+      "shield",
+      "quake"
+    ],
+    [
+      "hook",
+      "lift"
+    ],
+    [
+      "bomb",
+      "rush"
+    ],
+    [
+      "mirror"
+    ]
+  ],
+  "version": 1
+}
