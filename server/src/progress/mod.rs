@@ -4,16 +4,18 @@
 //! transaction. Mirrors the game's `Campaign`, which keeps the same rules for players
 //! without an account.
 
+pub mod reason;
 pub mod routes;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::api::ApiError;
+pub use reason::Reason;
 use crate::sim::{
-    content::{Content, Currency, Kind, Reward},
+    content::{Content, Currency, Goal, Kind, Reward},
     content,
     rng::SplitMix64,
     Deck, SLOTS,
@@ -149,6 +151,45 @@ impl Report {
     }
 }
 
+/// What one finished match adds to each stat, for every place that counts them: lifetime
+/// stats and today's quests (later events too). Most stats add up; best_score keeps the best.
+pub struct Tally {
+    add: BTreeMap<String, i64>,
+    best_score: i64,
+}
+
+impl Tally {
+    pub fn of(r: &Report) -> Tally {
+        let mut add: BTreeMap<String, i64> = [
+            ("played", 1),
+            ("won", r.won as i64),
+            ("lines", r.lines),
+            ("sent", r.sent),
+            ("quads", r.quads),
+            ("skills", r.skills_total()),
+        ]
+        .into_iter()
+        .map(|(k, n)| (k.to_string(), n))
+        .collect();
+        add.extend(r.skills.iter().map(|(k, &n)| (format!("skill_{k}"), n)));
+        Tally { add, best_score: r.score }
+    }
+
+    /// Progress `old` in `stat` with this match counted.
+    pub fn count(&self, stat: &str, old: i64) -> i64 {
+        if stat == "best_score" {
+            old.max(self.best_score)
+        } else {
+            old + self.add.get(stat).copied().unwrap_or(0)
+        }
+    }
+
+    /// The stats this match counts in.
+    pub fn stats(&self) -> impl Iterator<Item = &str> {
+        self.add.keys().map(String::as_str).chain(std::iter::once("best_score"))
+    }
+}
+
 fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(status, code, message)
 }
@@ -267,17 +308,17 @@ impl Profile {
 
     /// Adds coins and gems (negative to spend) with a ledger row. The reason must be new
     /// for this player: the database refuses a reason twice.
-    fn pay(&mut self, ch: &mut Changes, reason: String, coins: i64, gems: i64) {
+    fn pay(&mut self, ch: &mut Changes, reason: Reason, coins: i64, gems: i64) {
         if coins == 0 && gems == 0 {
             return;
         }
         self.coins += coins;
         self.gems += gems;
-        ch.ledger.push(Entry { reason, coins, gems, coins_after: self.coins, gems_after: self.gems });
+        ch.ledger.push(Entry { reason: reason.to_string(), coins, gems, coins_after: self.coins, gems_after: self.gems });
     }
 
     /// Pays a reward: coins, gems and skins; a skin already owned pays its price instead.
-    fn grant(&mut self, ch: &mut Changes, reason: String, r: &Reward) {
+    fn grant(&mut self, ch: &mut Changes, reason: Reason, r: &Reward) {
         let c = content();
         let (mut coins, mut gems) = (r.coins, r.gems);
         for id in &r.skins {
@@ -293,6 +334,28 @@ impl Profile {
             }
         }
         self.pay(ch, reason, coins, gems);
+    }
+
+    /// Pays `goal` once `progress` reached its target, with `extra` in the same ledger row
+    /// (a mission tier that is also a new mission level). `what` names it for the player.
+    fn claim_goal(
+        &mut self,
+        ch: &mut Changes,
+        reason: Reason,
+        goal: &Goal,
+        progress: i64,
+        extra: Option<&Reward>,
+        what: &str,
+    ) -> Result<(), ApiError> {
+        if progress < goal.target {
+            return Err(refuse(StatusCode::FORBIDDEN, "not_ready", format!("This {what} isn't done yet")));
+        }
+        let reward = match extra {
+            Some(e) => goal.reward.plus(e),
+            None => goal.reward.clone(),
+        };
+        self.grant(ch, reason, &reward);
+        Ok(())
     }
 
     /// Checks a report against what a match can do; the reason when it can't be real.
@@ -343,33 +406,21 @@ impl Profile {
     /// the first win, a share on replays). Returns the coins paid. `refresh_daily` first.
     pub fn apply_report(&mut self, ch: &mut Changes, r: &Report) -> Result<i64, String> {
         self.check_report(r)?;
-        let skills = r.skills_total();
-        let mut add: Vec<(String, i64)> = vec![
-            ("played".into(), 1),
-            ("won".into(), r.won as i64),
-            ("lines".into(), r.lines),
-            ("sent".into(), r.sent),
-            ("quads".into(), r.quads),
-            ("skills".into(), skills),
-        ];
-        add.extend(r.skills.iter().map(|(k, &n)| (format!("skill_{k}"), n)));
-        for (k, n) in &add {
-            *self.stats.entry(k.clone()).or_default() += n;
+        let tally = Tally::of(r);
+        for stat in tally.stats() {
+            let old = self.stats.get(stat).copied().unwrap_or(0);
+            self.stats.insert(stat.to_string(), tally.count(stat, old));
         }
-        let best = self.stats.entry("best_score".into()).or_default();
-        *best = (*best).max(r.score);
-        let add: HashMap<String, i64> = add.into_iter().collect();
         let c = content();
         for q in &mut self.daily {
-            let stat = &c.daily[q.i].stat;
-            q.progress = if stat == "best_score" { q.progress.max(r.score) } else { q.progress + add.get(stat).copied().unwrap_or(0) };
+            q.progress = tally.count(&c.daily[q.i].stat, q.progress);
         }
         if !r.won {
             return Ok(0);
         }
         let first = r.stage == self.beaten;
         let pay = c.stage_pay(r.stage, first);
-        let reason = if first { format!("stage:{}", r.stage) } else { format!("replay:{}:{}", r.stage, r.id) };
+        let reason = if first { Reason::Stage(r.stage) } else { Reason::Replay { stage: r.stage, report: r.id.clone() } };
         if first {
             self.beaten += 1;
         }
@@ -386,10 +437,7 @@ impl Profile {
         let Some(q) = c.main.get(n).filter(|_| n == self.main_claimed) else {
             return Err(refuse(StatusCode::BAD_REQUEST, "invalid", "This quest isn't open"));
         };
-        if self.stat(&q.stat) < q.target {
-            return Err(refuse(StatusCode::FORBIDDEN, "not_ready", "This quest isn't done yet"));
-        }
-        self.grant(ch, format!("main:{n}"), &q.reward);
+        self.claim_goal(ch, Reason::Main(n), q, self.stat(&q.stat), None, "quest")?;
         self.main_claimed += 1;
         Ok(())
     }
@@ -403,13 +451,9 @@ impl Profile {
         if q.claimed {
             return Err(conflict("Already claimed"));
         }
-        let d = &c.daily[q.i];
-        if q.progress < d.target {
-            return Err(refuse(StatusCode::FORBIDDEN, "not_ready", "This quest isn't done yet"));
-        }
-        self.daily[slot].claimed = true;
         let date = self.daily_date.clone().unwrap_or_default();
-        self.grant(ch, format!("daily:{date}:{slot}"), &d.reward);
+        self.claim_goal(ch, Reason::Daily { date, slot }, &c.daily[q.i], q.progress, None, "quest")?;
+        self.daily[slot].claimed = true;
         Ok(())
     }
 
@@ -423,7 +467,7 @@ impl Profile {
         }
         self.daily_bonus = true;
         let date = self.daily_date.clone().unwrap_or_default();
-        self.grant(ch, format!("daily_bonus:{date}"), &content().daily_bonus);
+        self.grant(ch, Reason::DailyBonus { date }, &content().daily_bonus);
         Ok(())
     }
 
@@ -438,19 +482,15 @@ impl Profile {
         if tier < done {
             return Err(conflict("Already claimed"));
         }
-        if tier > done || tier >= m.targets.len() {
+        let Some(goal) = c.mission_goal(m, tier).filter(|_| tier == done) else {
             return Err(refuse(StatusCode::BAD_REQUEST, "invalid", "This mission tier isn't open"));
-        }
-        if self.stat(stat) < m.targets[tier] {
-            return Err(refuse(StatusCode::FORBIDDEN, "not_ready", "This mission isn't done yet"));
-        }
+        };
+        // This claim is a new mission level when the claims so far, with it, make one.
+        let claimed = self.mission_tiers.values().sum::<usize>() + 1;
+        let level = (claimed as i64 % c.mission_level.every == 0).then_some(&c.mission_level.reward);
+        let reason = Reason::Mission { stat: stat.to_string(), tier };
+        self.claim_goal(ch, reason, &goal, self.stat(stat), level, "mission")?;
         self.mission_tiers.insert(stat.to_string(), tier + 1);
-        let claimed: usize = self.mission_tiers.values().sum();
-        let mut reward = c.mission_rewards[tier].clone();
-        if claimed as i64 % c.mission_level.every == 0 {
-            reward = reward.plus(&c.mission_level.reward);
-        }
-        self.grant(ch, format!("mission:{stat}:{tier}"), &reward);
         Ok(())
     }
 
@@ -477,7 +517,7 @@ impl Profile {
             Currency::Coins => (-skin.price, 0),
             Currency::Gems => (0, -skin.price),
         };
-        self.pay(ch, format!("buy:{item}"), coins, gems);
+        self.pay(ch, Reason::Buy(item.to_string()), coins, gems);
         self.owned.push(item.to_string());
         ch.items.push((item.to_string(), "buy"));
         Ok(())
@@ -637,7 +677,7 @@ impl Profile {
         note(pay_c != im.coins, "coins");
         note(pay_g != im.gems, "gems");
 
-        self.pay(ch, "import".into(), pay_c, pay_g);
+        self.pay(ch, Reason::Import, pay_c, pay_g);
         ch.items.extend(self.owned.iter().map(|id| (id.clone(), "import")));
         self.imported = true;
         self.daily_date = None; // today's quests for the new unlocks

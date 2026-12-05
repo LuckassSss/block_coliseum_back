@@ -76,12 +76,20 @@ pub struct Mission {
     pub targets: Vec<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Daily {
+/// Something to do and what it pays: reach `target` in `stat`. Main quests, daily
+/// quests and mission tiers are all goals; where the progress comes from (lifetime stats
+/// or today's counts) is up to whoever claims it (`Profile::claim_goal`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Goal {
     pub stat: String,
     pub target: i64,
     pub reward: Reward,
 }
+
+/// The stats the server counts, for goals to name: from match reports (REPORT_STATS, plus
+/// `skill_<name>` for each skill) and from the profile itself.
+pub const REPORT_STATS: [&str; 7] = ["played", "won", "lines", "sent", "quads", "skills", "best_score"];
+pub const PROFILE_STATS: [&str; 4] = ["beaten", "owned", "deck_skills", "online_played"];
 
 /// What one claim pays: coins, gems and skins. The same shape for every kind of reward.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -100,13 +108,6 @@ impl Reward {
     pub fn plus(&self, o: &Reward) -> Reward {
         Reward { coins: self.coins + o.coins, gems: self.gems + o.gems, skins: [&self.skins[..], &o.skins[..]].concat() }
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Main {
-    pub stat: String,
-    pub target: i64,
-    pub reward: Reward,
 }
 
 /// Every `every` mission claims is a new mission level, which pays `reward`.
@@ -143,12 +144,12 @@ pub struct Content {
     pub mission_rewards: Vec<Reward>,
     pub mission_level: MissionLevel,
     /// The pool daily quests are picked from, daily_count a day.
-    pub daily: Vec<Daily>,
+    pub daily: Vec<Goal>,
     pub daily_count: usize,
     /// For finishing all of a day's quests.
     pub daily_bonus: Reward,
     /// The main quests, done in order.
-    pub main: Vec<Main>,
+    pub main: Vec<Goal>,
 }
 
 /// The rules, read from content.json once.
@@ -220,6 +221,21 @@ impl Content {
         self.skills.iter().map(String::as_str).filter(|s| self.unlock_step(s) <= step).collect()
     }
 
+    /// Tier `tier` of mission `m` as a goal: its target, and that tier's reward.
+    pub fn mission_goal(&self, m: &Mission, tier: usize) -> Option<Goal> {
+        Some(Goal { stat: m.stat.clone(), target: *m.targets.get(tier)?, reward: self.mission_rewards.get(tier)?.clone() })
+    }
+
+    /// A stat a match report counts: what today's quests (and later events) can follow.
+    pub fn is_report_stat(&self, stat: &str) -> bool {
+        REPORT_STATS.contains(&stat) || stat.strip_prefix("skill_").is_some_and(|s| self.skills.iter().any(|k| k == s))
+    }
+
+    /// Any stat the server counts.
+    pub fn is_stat(&self, stat: &str) -> bool {
+        self.is_report_stat(stat) || PROFILE_STATS.contains(&stat)
+    }
+
     /// Checks what the server relies on, so a bad export fails the tests, not a player.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 2 {
@@ -282,15 +298,16 @@ impl Content {
             if m.targets.is_empty() || m.targets.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(format!("mission {}: targets must rise", m.stat));
             }
+            if !self.is_stat(&m.stat) {
+                return Err(format!("mission {}: unknown stat", m.stat));
+            }
         }
         if self.daily_count == 0 || self.daily_count > self.daily.iter().filter(|q| !q.stat.starts_with("skill_")).count() {
             return Err("daily_count: more than the quests every player can get".into());
         }
         for q in &self.daily {
-            if let Some(skill) = q.stat.strip_prefix("skill_") {
-                if Skill::from_name(skill).is_none() {
-                    return Err(format!("daily quest {}: unknown skill", q.stat));
-                }
+            if !self.is_report_stat(&q.stat) {
+                return Err(format!("daily quest {}: not a stat matches count", q.stat));
             }
             if q.target <= 0 {
                 return Err(format!("daily quest {}", q.stat));
@@ -298,8 +315,8 @@ impl Content {
             self.check_reward(&q.reward).map_err(|why| format!("daily quest {}: {why}", q.stat))?;
         }
         for (n, q) in self.main.iter().enumerate() {
-            if q.target <= 0 {
-                return Err(format!("main quest {n}"));
+            if q.target <= 0 || !self.is_stat(&q.stat) {
+                return Err(format!("main quest {n}: target or stat {}", q.stat));
             }
             self.check_reward(&q.reward).map_err(|why| format!("main quest {n}: {why}"))?;
         }
@@ -381,6 +398,12 @@ mod tests {
         let mut c = fresh();
         c.passives.get_mut("nova").unwrap().insert("size".into(), 1.5);
         assert!(c.validate().is_err(), "a count must be whole");
+        let mut c = fresh();
+        c.daily[0].stat = "beaten".into();
+        assert!(c.validate().unwrap_err().contains("daily quest beaten"), "a daily quest must follow a match stat");
+        let mut c = fresh();
+        c.main[0].stat = "jumps".into();
+        assert!(c.validate().unwrap_err().contains("jumps"), "an unknown stat");
         let mut c = fresh();
         c.skins.get_mut("glacier").unwrap().passive = "laser".into();
         assert!(c.validate().unwrap_err().contains("glacier"), "a skin naming an unknown passive");
