@@ -1104,6 +1104,27 @@ mod tests {
     }
 
     #[test]
+    fn play_goes_on_after_an_upload() {
+        let mut p = Profile::new();
+        p.refresh_daily(DAY);
+        p.import(&mut Changes::default(), &honest(), DAY).unwrap();
+        let mut ch = Changes::default();
+        assert!(p.apply_report(&mut ch, &report(13, true)).is_err(), "stage 14 isn't open");
+        assert_eq!(p.apply_report(&mut ch, &report(12, true)), Ok(c_reward(12)), "stage 13 pays in full");
+        assert_eq!(code(p.claim_main(&mut ch, 5)), "ok", "the next main quest: a quad");
+        assert!(p.owns("diamond_bit@0"));
+        assert_eq!(code(p.claim_mission(&mut ch, "beaten", 1)), "already_claimed", "uploaded tiers count as claimed");
+        assert_eq!(code(p.claim_mission(&mut ch, "beaten", 2)), "not_ready");
+        assert_eq!(code(p.claim_mission(&mut ch, "played", 0)), "ok", "31 matches played");
+        assert_eq!(code(p.buy(&mut ch, "midnight")), "owned", "uploaded items are owned");
+        assert!(ch.ledger.iter().all(|e| e.reason != "import"));
+    }
+
+    fn c_reward(stage: usize) -> i64 {
+        content().stage_pay(stage, true)
+    }
+
+    #[test]
     fn an_account_with_progress_keeps_it() {
         let mut p = Profile::new();
         p.refresh_daily(DAY);
