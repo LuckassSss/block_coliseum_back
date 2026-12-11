@@ -366,15 +366,24 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                         sides[1 - i].send(ServerMsg::OpponentAway { secs: cfg.reconnect_secs });
                         tracing::info!(room = %room_id, side = i, "player away");
                     }
-                    Some(_) if Instant::now() < play_at => {} // too early: dropped
+                    Some((seq, _)) if Instant::now() < play_at => {
+                        sides[i].read = sides[i].read.max(seq); // too early: dropped
+                    }
                     Some((seq, m)) => {
+                        let t = game_time(Instant::now());
                         if seq > 0 {
                             if seq <= sides[i].read {
                                 continue; // sent again after a resume, but already read
                             }
+                            // A gap: boards the game didn't send again after a resume (it
+                            // sends again everything but its older boards).
+                            let missed = seq - sides[i].read - 1;
                             sides[i].read = seq;
+                            if let Some(r) = sides[i].referee.as_mut().filter(|_| missed > 0) {
+                                r.missed_boards(missed as i64, t);
+                            }
                         }
-                        from_player(&room_id, &mut sides, i, m, game_time(Instant::now()), cfg.speed);
+                        from_player(&room_id, &mut sides, i, m, t, cfg.speed);
                     }
                 }
             }
@@ -1300,5 +1309,90 @@ mod tests {
         assert!(matches!(rx_a.recv().await, Some(ServerMsg::MatchStart { .. })));
         let s = rooms.stats.take(false);
         assert_eq!((s.ended, s.refused), ([0, 1, 0, 0], 1), "the freeze was refused after waiting");
+    }
+
+    /// After a resume the game sends again what the room hadn't read, but only its latest
+    /// board. The room counts the boards it never got (the gap in seqs) as locks, so the
+    /// referee doesn't hold back a real game's numbers or skills.
+    #[tokio::test(start_paused = true)]
+    async fn boards_skipped_by_a_resume_dont_hold_the_score_back() {
+        let cfg = Config { max_secs: 120.0, ..fast() };
+        let rooms = Rooms::default();
+        let (s, to_room, mut rx) = raw_seat("ann", 3);
+        start(cfg.clone(), rooms.clone(), s, None);
+        let seed = loop {
+            if let Some((_, ServerMsg::MatchStart { seed, .. })) = rx.recv().await {
+                break seed;
+            }
+        };
+        let deck = Deck::bot();
+        let mut board = Board::new(seed.parse().unwrap());
+        board.set_loadout(deck.skills, deck.passives);
+        board.passives = false;
+        let mut bot = Bot::for_stage(50, 7);
+        let mut shown = (-1, false, -1, -1);
+        let dt = TICK.as_secs_f64() * cfg.speed;
+        let (mut seq, mut frame, mut skipped) = (0u64, 0u64, 0);
+        let mut backlog: Vec<(u64, ClientMsg)> = Vec::new();
+        let mut latest: Option<(u64, ClientMsg)> = None;
+        let end = 'play: loop {
+            tokio::time::sleep(TICK).await;
+            frame += 1;
+            while let Ok((_, m)) = rx.try_recv() {
+                match m {
+                    ServerMsg::Incoming(e) => {
+                        if let Some(effect) = e.effect() {
+                            board.apply(effect);
+                        }
+                    }
+                    m @ ServerMsg::MatchEnd { .. } => break 'play m,
+                    _ => {}
+                }
+            }
+            board.update(dt);
+            bot.update(&mut board, dt);
+            let away = frame % 300 >= 240; // 1 s of every 5 the connection is down
+            let mut msgs: Vec<ClientMsg> = board.outbox.drain(..).map(|e| ClientMsg::Event(BoardEvent::from_effect(e))).collect();
+            msgs.extend(board.fired.drain(..).map(|(s, power)| ClientMsg::Event(BoardEvent::SkillFired { skill: s.name().into(), power })));
+            let now = (board.piece_id, board.over, board.pending_garbage, board.score);
+            let mut state = None;
+            if now != shown {
+                shown = now;
+                state = Some(ClientMsg::PieceLocked(BoardState {
+                    grid: board.colors(),
+                    score: board.score,
+                    lines: board.lines,
+                    pending_junk: board.pending_garbage,
+                    over: board.over,
+                    redline: 0,
+                }));
+            }
+            for m in msgs {
+                seq += 1;
+                backlog.push((seq, m));
+            }
+            if let Some(m) = state {
+                seq += 1;
+                if latest.replace((seq, m)).is_some() {
+                    skipped += 1; // an older board, never sent
+                }
+            }
+            if board.over {
+                seq += 1;
+                backlog.push((seq, ClientMsg::ToppedOut { score: board.score }));
+            }
+            if !away {
+                // Connected (or back): everything waiting, in seq order.
+                backlog.extend(latest.take());
+                backlog.sort_by_key(|(n, _)| *n);
+                for m in backlog.drain(..) {
+                    to_room.send(m).await.unwrap();
+                }
+            }
+        };
+        assert!(skipped > 5, "boards skipped: {skipped}");
+        let ServerMsg::MatchEnd { your_score, .. } = end else { unreachable!() };
+        assert!(your_score > 0);
+        assert_eq!(rooms.stats.take(false).refused, 0, "nothing held back");
     }
 }

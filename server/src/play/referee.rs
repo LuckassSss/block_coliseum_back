@@ -48,8 +48,11 @@ pub struct Referee {
     grid: Vec<u8>,
     score: i64,
     lines: i32,
-    /// Board reports whose grid changed: each is a lock (or a top-out).
+    /// Board reports whose grid changed: each is a lock (or a top-out). Boards the game
+    /// never sent (`missed_boards`) count too.
     locks: i64,
+    /// Of those, the missed ones since the last board report.
+    unshown: i64,
     /// Junk rows sent to this board: they can be cleared too.
     junk_in: i64,
     /// Junk rows this player may still send.
@@ -72,6 +75,7 @@ impl Referee {
             score: 0,
             lines: 0,
             locks: 0,
+            unshown: 0,
             junk_in: 0,
             junk: 0,
             tickets: Vec::new(),
@@ -107,6 +111,17 @@ impl Referee {
         }
     }
 
+    /// The game skipped `n` boards: after a reconnect it sends only its latest one (the
+    /// room sees the gap in seqs). They count as locks, so the next board's numbers and
+    /// the skills fired meanwhile aren't held back; never more than the lock speed limit
+    /// allows at `t` (with room for the board that comes next).
+    pub fn missed_boards(&mut self, n: i64, t: f64) {
+        let room = (LOCK_BURST + LOCKS_PER_SEC * t).ceil() as i64 - 1 - self.locks;
+        let n = n.min(room).max(0);
+        self.locks += n;
+        self.unshown += n;
+    }
+
     /// A board report at game time `t`. Ok: what the opponent is shown, with the score and
     /// lines held to what the locks allow (the second value names what was held back).
     /// Err: a board no game could send; the room drops it.
@@ -118,7 +133,7 @@ impl Referee {
             s.redline = most_redline;
             held = Some("redline");
         }
-        let locked = s.grid != self.grid;
+        let locked = s.grid != self.grid || self.unshown > 0;
         if locked {
             if self.locks as f64 >= LOCK_BURST + LOCKS_PER_SEC * t {
                 return Err("too many locks");
@@ -134,12 +149,14 @@ impl Referee {
             self.lines
         };
         let lines = s.lines.clamp(self.lines, most_lines.max(self.lines));
-        // Score: a hard drop per lock, plus the lines at the level they reach.
+        // Score: a hard drop per lock (+1 of slack, and the missed ones), plus the lines at
+        // the level they reach.
         let d = (lines - self.lines) as i64;
         let level = (lines / 8) as i64;
         let gunmetal = 1.0 + tuning().gunmetal_score * self.passive(Passive::Gunmetal) as f64;
+        let drops = 2 + std::mem::take(&mut self.unshown);
         let most_score = if locked {
-            self.score + 2 * (2 * H as i64) + ((d * LINE_POINTS * (level + 1)) as f64 * gunmetal).ceil() as i64 + d
+            self.score + drops * (2 * H as i64) + ((d * LINE_POINTS * (level + 1)) as f64 * gunmetal).ceil() as i64 + d
         } else {
             self.score
         };
@@ -267,13 +284,20 @@ mod tests {
         referee: Referee,
         shown: (i32, bool, i32, i64),
         held: Vec<BoardEvent>,
+        /// While away: the boards not sent, and the effects waiting for the reconnect, each
+        /// with the boards missed before it.
+        missed: i64,
+        backlog: Vec<(i64, BoardEvent)>,
     }
 
     /// Two stage-50 bots play `secs` game seconds against each other, at 60 frames a
     /// second. Every frame, each side's messages go to its referee in the game's order
     /// (effects, skills fired, board), and what the referee lets through reaches the
     /// other board. Returns the refusals, the effects still held at the end, and the scores.
-    fn duel(d: [&Deck; 2], gem_passives: bool, seed: u64, secs: f64) -> (Vec<&'static str>, usize, [i64; 2]) {
+    /// `blackout`: side 0 drops its connection for this many seconds out of every 10, and
+    /// when it's back only its latest board arrives (the game's resume), standing for the
+    /// boards it missed.
+    fn duel(d: [&Deck; 2], gem_passives: bool, seed: u64, secs: f64, blackout: f64) -> (Vec<&'static str>, usize, [i64; 2]) {
         let mut rng = SplitMix64::new(seed);
         let match_seed = rng.next_u64() >> 1;
         let mut players: Vec<Player> = (0..2)
@@ -287,6 +311,8 @@ mod tests {
                     referee: Referee::new(d[i], gem_passives),
                     shown: (-1, false, -1, -1),
                     held: Vec::new(),
+                    missed: 0,
+                    backlog: Vec::new(),
                 }
             })
             .collect();
@@ -311,6 +337,24 @@ mod tests {
                         Verdict::Refuse(why) => refused.push(why),
                     }
                 };
+                let away = i == 0 && t % 10.0 < blackout;
+                if away {
+                    for e in msgs {
+                        p.backlog.push((std::mem::take(&mut p.missed), e));
+                    }
+                    msgs = Vec::new();
+                } else {
+                    // Back: what waited goes first, in order, with the gaps the room sees.
+                    let backlog = std::mem::take(&mut p.backlog);
+                    msgs = backlog
+                        .into_iter()
+                        .map(|(missed, e)| {
+                            p.referee.missed_boards(missed, t);
+                            e
+                        })
+                        .chain(msgs)
+                        .collect();
+                }
                 for e in msgs {
                     handle(p, e, &mut sent, &mut refused);
                     let held = std::mem::take(&mut p.held);
@@ -319,7 +363,16 @@ mod tests {
                     }
                 }
                 let now = (p.board.piece_id, p.board.over, p.board.pending_garbage, p.board.score);
-                if now != p.shown {
+                if now != p.shown && away {
+                    p.shown = now;
+                    p.missed += 1;
+                } else if now != p.shown || (p.missed > 0 && !away) {
+                    // Back: the latest board is sent, and the ones before it were missed.
+                    let skipped = if now != p.shown { p.missed } else { p.missed - 1 };
+                    if skipped > 0 {
+                        p.referee.missed_boards(skipped, t);
+                    }
+                    p.missed = 0;
                     p.shown = now;
                     match p.referee.board(board_of(&p.board), t) {
                         Ok((_, Some(why))) | Err(why) => refused.push(why),
@@ -371,7 +424,7 @@ mod tests {
         }
         for (n, (a, b, gem)) in decks.iter().enumerate() {
             for seed in 0..4 {
-                let (refused, held, _) = duel([a, b], *gem, seed * 31 + n as u64, 300.0);
+                let (refused, held, _) = duel([a, b], *gem, seed * 31 + n as u64, 300.0, 0.0);
                 assert!(refused.is_empty(), "deck pair {n}, seed {seed}: refused {refused:?}");
                 assert_eq!(held, 0, "deck pair {n}, seed {seed}: effects left waiting");
             }
@@ -434,6 +487,33 @@ mod tests {
         }
         assert_eq!(r.board(filled(most + 1, 0, 0), 2.0).unwrap_err(), "too many locks");
         assert!(r.board(filled(most + 1, 0, 0), 3.0).is_ok(), "a second later, a few more");
+    }
+
+    /// After a reconnect the game sends only its latest board: it stands for the boards
+    /// it missed, so its numbers aren't held back.
+    #[test]
+    fn a_board_after_a_reconnect_counts_for_the_ones_missed() {
+        let basic = Deck::bot();
+        for seed in 0..6 {
+            for blackout in [0.5, 2.0, 6.0] {
+                let (refused, held, _) = duel([&basic, &basic], false, seed, 120.0, blackout);
+                assert!(refused.is_empty(), "seed {seed}, {blackout} s away: refused {refused:?}");
+                assert_eq!(held, 0);
+            }
+        }
+    }
+
+    /// Claiming many missed boards gets no more than the lock speed limit allows.
+    #[test]
+    fn missed_boards_are_held_to_the_lock_speed_limit() {
+        let mut r = Referee::new(&Deck::bot(), false);
+        r.missed_boards(1_000_000, 1.0);
+        let (shown, held) = r.board(filled(4, 999_999, 99), 1.0).unwrap();
+        let most = (LOCK_BURST + LOCKS_PER_SEC * 1.0) as i64;
+        assert_eq!(held, Some("numbers grew too fast"));
+        assert!(shown.lines as i64 <= PIECE_CELLS * (most + 2) / W as i64, "{} lines", shown.lines);
+        assert!(shown.score < 30_000, "{} points", shown.score);
+        assert_eq!(r.board(filled(5, 0, 0), 1.0).unwrap_err(), "too many locks", "the claim used up the locks");
     }
 
     #[test]
