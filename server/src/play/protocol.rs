@@ -8,6 +8,8 @@
 //!                 after a lost connection; got = the last server seq the game read
 //!   piece_locked  BoardState: after every piece locks, and when junk arrives or the board tops out
 //!   event         BoardEvent: an effect on the opponent (junk, freeze, rush) or a skill that fired
+//!   placed        (4) Placement {n, x, y, rot, drop, t, applied}: a piece locked (sim::board).
+//!                 Sent before that frame's events and board; the room replays it (shadow.rs)
 //!   topped_out    {score}: the board is out; its score is final
 //!   leave         {}: give up (a loss)
 //! Server -> client
@@ -36,7 +38,8 @@
 //! already read. When a protocol 3 player's connection drops during play, the room waits
 //! RECONNECT_SECS for a `resume` before it counts as a loss. Protocol 2 players get none of
 //! this (no seq, resume, alive, opponent_away/back); their drop is a loss at once. The server
-//! speaks the current protocol and the one before it, and the two can meet in one match.
+//! speaks the current protocol and the ones before it back to OLDEST_PROTOCOL, and they can
+//! meet in one match. Protocol 4 is protocol 3 plus `placed`.
 //!
 //! One match per connection: after match_end the server closes it. Connect again to play again.
 //! The server pings every 5 s and closes a connection it hears nothing from for 15 s. A newer
@@ -50,17 +53,19 @@
 use serde::{Deserialize, Serialize};
 
 use crate::sim::{
-    board::{Effect, Skill, GARBAGE, H, W},
+    board::{Effect, Placement, Skill, GARBAGE, H, W},
     Outcome,
 };
 
 /// 2: match_start has start_in. A version 1 game would play through the countdown, with
 /// its pieces dropped, so it is asked to update.
 /// 3: seq, resume, alive, opponent_away/back (reconnecting).
-pub const PROTOCOL_VERSION: u32 = 3;
-/// The oldest version still accepted: always the one before, so the server can be deployed
-/// before the game reaches players.
-pub const OLDEST_PROTOCOL: u32 = PROTOCOL_VERSION - 1;
+/// 4: `placed`, each lock, for the server to replay.
+pub const PROTOCOL_VERSION: u32 = 4;
+/// The oldest version still accepted: at least the one before, so the server can be deployed
+/// before the game reaches players. 2 until a protocol 3+ game is out: that's what players
+/// have (2026-12).
+pub const OLDEST_PROTOCOL: u32 = 2;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -68,6 +73,7 @@ pub enum ClientMsg {
     JoinQueue { protocol_version: u32, deck: DeckData },
     PieceLocked(BoardState),
     Event(BoardEvent),
+    Placed(Placement),
     ToppedOut { score: i64 },
     Leave,
     Resume { room_id: String, token: String, got: u64 },
@@ -291,6 +297,10 @@ mod tests {
             serde_json::from_value(json!({"type": "topped_out", "payload": {"score": 5}})).unwrap(),
             ClientMsg::ToppedOut { score: 5 }
         ));
+        let placed: ClientMsg = serde_json::from_value(json!({"type": "placed", "payload": {
+            "n": 3, "x": 4, "y": 15, "rot": 1, "drop": 12, "t": 2.5, "applied": 0}}))
+        .unwrap();
+        assert!(matches!(placed, ClientMsg::Placed(ref p) if p.n == 3 && p.drop == 12 && p.t == 2.5));
         assert!(serde_json::from_value::<ClientMsg>(json!({"type": "hack"})).is_err());
     }
 

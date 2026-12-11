@@ -134,13 +134,28 @@ mod tests {
     /// The same two bot matches as test.gd ("parity" there) give the same numbers: frames
     /// played, scores, lines, junk sent and pieces, for each board. When the rules change,
     /// both sides change and both tests are updated together.
+    /// A board's recorded locks in a few numbers: how many, their fields summed with
+    /// weights, and their times in ms summed. test.gd's `placements()` is the same.
+    fn placements(b: &Board) -> [i64; 3] {
+        let mut out = [b.placed.len() as i64, 0, 0];
+        for p in &b.placed {
+            out[1] += (p.x + 10 * p.y + 1000 * p.rot + 10_000 * p.drop) as i64 + 1_000_000 * p.applied as i64;
+            out[2] += (p.t * 1000.0).round() as i64;
+        }
+        out
+    }
+
     #[test]
     fn same_match_as_the_game() {
         let mut a = Board::new(7);
         let mut c = Board::new(7);
+        a.record = true;
+        c.record = true;
         let (mut ba, mut bc) = (Bot::new(0.22, 0.08, 1), Bot::new(0.22, 0.08, 2));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, false);
         assert_eq!(summary(f, &a, &c), [11964, 38868, 41030, 65, 67, 9, 9, 194, 180], "default decks");
+        // The game reports the same locks the server replays (play/shadow.rs).
+        assert_eq!([placements(&a), placements(&c)], [[193, 3938531895, 19228032], [179, 3594325414, 17017728]], "placements");
 
         let mut a = Board::new(99);
         let mut c = Board::new(99);

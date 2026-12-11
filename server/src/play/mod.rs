@@ -29,6 +29,7 @@
 pub mod protocol;
 pub mod referee;
 pub mod room;
+pub mod shadow;
 
 use std::{
     collections::HashMap,
@@ -185,7 +186,7 @@ pub struct Seat {
     pub deck_data: DeckData,
     /// What `Deck::check` made of it: the referee reads the skills and passives.
     pub deck: Deck,
-    /// The game's protocol version (2 or 3): 3 can reconnect.
+    /// The game's protocol version (2 to 4): 3 and up can reconnect, 4 reports its locks.
     pub protocol: u32,
     pub out: mpsc::Sender<Out>,
     pub inbox: Inbox,

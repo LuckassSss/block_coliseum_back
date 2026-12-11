@@ -7,8 +7,14 @@
 //! One difference: the game's offline boards change each other directly. Here a board
 //! only puts its effects on the opponent into `outbox`, and whoever runs the match
 //! passes them on with `apply` (see `play_pair` in the tests, and the match room).
+//!
+//! Replays: a board can record each lock as a `Placement` (where the piece came to rest),
+//! and `place` locks a recorded piece on another board with the same seed. The match room
+//! replays each player's placements this way (play/shadow.rs).
 
 use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 use super::content::{content, Content};
 use super::rng::SplitMix64;
@@ -239,6 +245,20 @@ pub enum Effect {
 
 pub type Cells = Vec<(i32, i32)>;
 
+/// One locked piece, as the game reports it: piece `n` (its piece id) rested at (x, y)
+/// after `rot` turns, `drop` rows of it by a hard drop (2 points a row). `t`: the board's
+/// game seconds at the lock. `applied`: incoming effects the board had applied by then.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Placement {
+    pub n: i32,
+    pub x: i32,
+    pub y: i32,
+    pub rot: i32,
+    pub drop: i32,
+    pub t: f64,
+    pub applied: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Board {
     pub grid: Vec<i32>,
@@ -276,6 +296,17 @@ pub struct Board {
     frost_timer: f64,
     arcane_count: i32,
     pub sent: i32,
+    /// Turns since the piece spawned (0..3).
+    pub rot: i32,
+    /// Game seconds this board has run (frozen ones too).
+    pub clock: f64,
+    /// Incoming effects applied so far.
+    pub applied: i32,
+    /// Hard-drop rows of the piece locking now.
+    drop_rows: i32,
+    /// When `record` is on, every lock as a Placement, for whoever runs the board to empty.
+    pub record: bool,
+    pub placed: Vec<Placement>,
 }
 
 pub fn shape_cells(t: usize) -> Cells {
@@ -389,6 +420,12 @@ impl Board {
             frost_timer: 0.0,
             arcane_count: 0,
             sent: 0,
+            rot: 0,
+            clock: 0.0,
+            applied: 0,
+            drop_rows: 0,
+            record: false,
+            placed: Vec::new(),
         };
         b.next = b.take();
         b.spawn();
@@ -441,6 +478,7 @@ impl Board {
         let top = self.cells.iter().map(|c| c.1).min().unwrap_or(0).min(H as i32);
         self.py = -top;
         self.piece_id += 1;
+        self.rot = 0;
         self.fall_timer = 0.0;
         if !fits(&self.grid, &self.cells, self.px, self.py) {
             self.over = true;
@@ -451,6 +489,7 @@ impl Board {
         if self.over {
             return;
         }
+        self.clock += delta;
         if self.frozen > 0.0 {
             self.frozen = (self.frozen - delta).max(0.0);
             return;
@@ -489,6 +528,7 @@ impl Board {
                 self.cells = r;
                 self.px += kx;
                 self.py += ky;
+                self.rot = (self.rot + 1) % 4;
                 return true;
             }
         }
@@ -501,8 +541,67 @@ impl Board {
         }
         let y = drop_y(&self.grid, &self.cells, self.px, self.py);
         self.score += 2 * (y - self.py) as i64;
+        self.drop_rows = y - self.py;
         self.py = y;
         self.lock();
+    }
+
+    /// Game time passing between replayed locks: freeze, rush and the timed passives, as
+    /// `update` runs them a frame at a time, but nothing falls. Close to the game's frames,
+    /// not exact: the timed passives can be a frame off.
+    pub fn advance(&mut self, secs: f64) {
+        const FRAME: f64 = 1.0 / 60.0;
+        let mut left = secs;
+        while left > 1e-9 && !self.over {
+            let d = left.min(FRAME);
+            left -= d;
+            self.clock += d;
+            if self.frozen > 0.0 {
+                self.frozen = (self.frozen - d).max(0.0);
+                continue;
+            }
+            self.rushed = (self.rushed - d).max(0.0);
+            self.tick_passives(d);
+        }
+    }
+
+    /// Locks the current piece where placement `p` says it came to rest. Err: no game could
+    /// have put it there (the board is unchanged then). Not checked yet: that the piece
+    /// could get there from where it spawned.
+    pub fn place(&mut self, p: &Placement) -> Result<(), &'static str> {
+        if self.over {
+            return Err("placed after the end");
+        }
+        if p.n != self.piece_id {
+            return Err("wrong piece");
+        }
+        if !(0..4).contains(&p.rot) {
+            return Err("bad rotation");
+        }
+        let mut cells = shape_cells(self.typ);
+        for _ in 0..p.rot {
+            cells = rotate_cells(&cells, shape_size(self.typ));
+        }
+        if !fits(&self.grid, &cells, p.x, p.y) {
+            return Err("doesn't fit");
+        }
+        if fits(&self.grid, &cells, p.x, p.y + 1) {
+            return Err("not resting");
+        }
+        // A hard drop falls straight down through free rows. Kicks can lift a piece above
+        // the spawn row, but never a board's height.
+        let from = p.y - p.drop;
+        if p.drop < 0 || from < -(H as i32) || !fits(&self.grid, &cells, p.x, from) || drop_y(&self.grid, &cells, p.x, from) != p.y {
+            return Err("bad drop");
+        }
+        self.cells = cells;
+        self.px = p.x;
+        self.py = p.y;
+        self.rot = p.rot;
+        self.score += 2 * p.drop as i64;
+        self.drop_rows = p.drop;
+        self.lock();
+        Ok(())
     }
 
     fn tick_passives(&mut self, delta: f64) {
@@ -543,6 +642,7 @@ impl Board {
 
     /// An effect from the opponent.
     pub fn apply(&mut self, e: Effect) {
+        self.applied += 1;
         match e {
             Effect::Junk(rows) => self.receive_garbage(rows.max(0)),
             Effect::Freeze(secs) => self.frozen = self.frozen.max(secs),
@@ -675,6 +775,18 @@ impl Board {
     }
 
     fn lock(&mut self) {
+        if self.record {
+            self.placed.push(Placement {
+                n: self.piece_id,
+                x: self.px,
+                y: self.py,
+                rot: self.rot,
+                drop: self.drop_rows,
+                t: self.clock,
+                applied: self.applied,
+            });
+        }
+        self.drop_rows = 0;
         for &(vx, vy) in &self.cells {
             let gy = self.py + vy;
             if gy < 0 {

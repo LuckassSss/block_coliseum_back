@@ -10,6 +10,9 @@
 //! Time running out is a loss by disconnect, as is a drop during the countdown, any drop of
 //! a protocol 2 player, and `leave`. A finished room stays for END_LINGER, so a player who
 //! comes back just after the end still gets match_end.
+//!
+//! Protocol 4 players also report each lock; a shadow board (shadow.rs) replays them and
+//! logs where the player's reports differ. It doesn't change the match yet.
 
 use std::{
     collections::HashMap,
@@ -26,6 +29,7 @@ use uuid::Uuid;
 use super::{
     protocol::{BoardEvent, BoardState, ClientMsg, EndReason, PlayerInfo, Rules, ServerMsg},
     referee::{Referee, Verdict},
+    shadow::Shadow,
     Config, Inbox, Out, Recorder, Seat,
 };
 use crate::sim::{
@@ -43,6 +47,10 @@ const HOLD: Duration = Duration::from_secs(2);
 const MOST_HELD: usize = 64;
 /// How long a finished room still answers `resume` (with match_end).
 const END_LINGER: Duration = Duration::from_secs(60);
+
+/// Tests: each finished room's shadow summaries, by room id.
+#[cfg(test)]
+pub static SHADOWS: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
 /// Running rooms by id: how to reach each one for a `resume`.
 pub type Rooms = Arc<Mutex<HashMap<String, mpsc::Sender<Control>>>>;
@@ -77,6 +85,8 @@ struct Side {
     /// A player's referee (None for the bot), and their effects waiting to be paid for.
     referee: Option<Referee>,
     held: Vec<(Instant, BoardEvent)>,
+    /// Protocol 4: the player's board, replayed from their locks.
+    shadow: Option<Shadow>,
     /// The game's protocol version (0 for the bot).
     protocol: u32,
     /// Protocol 3: the seat's secret for `resume`.
@@ -105,6 +115,7 @@ impl Side {
             redline: 0,
             referee: None,
             held: Vec::new(),
+            shadow: None,
             protocol: 0,
             token: None,
             connection: 0,
@@ -198,6 +209,9 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                 side.protocol = seat.protocol;
                 if seat.protocol >= 3 {
                     side.token = Some(hex::encode(rand::random::<[u8; 16]>()));
+                }
+                if seat.protocol >= 4 {
+                    side.shadow = Some(Shadow::new(&room_id, i, seed, &seat.deck, cfg.gem_passives));
                 }
                 sides.push(side);
             }
@@ -312,7 +326,9 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                             }
                             sides[i].read = seq;
                         }
-                        from_player(&room_id, &mut sides, i, m, game_time);
+                        // How far a game's clock can be: real seconds since play began.
+                        let clock = Instant::now().saturating_duration_since(play_at).as_secs_f64() * cfg.speed;
+                        from_player(&room_id, &mut sides, i, m, game_time, clock, cfg.speed);
                     }
                 }
             }
@@ -335,7 +351,10 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
         sides[i].send(ServerMsg::MatchEnd { result: r, reason, your_score, opponent_score, trophies });
     }
     let refused: Vec<u32> = sides.iter().map(|s| s.referee.as_ref().map_or(0, |r| r.refused.values().sum())).collect();
-    tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), ?refused, "match ended");
+    let shadow: Vec<String> = sides.iter().map(|s| s.shadow.as_ref().map_or("-".into(), Shadow::summary)).collect();
+    tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), ?refused, ?shadow, "match ended");
+    #[cfg(test)]
+    SHADOWS.lock().unwrap().push((room_id.clone(), shadow));
 
     // A player whose connection dropped near the end can still come back for match_end.
     if sides.iter().any(Side::resumable) {
@@ -408,6 +427,9 @@ fn deliver(to: &mut Side, e: BoardEvent) {
             if let (BoardEvent::Junk { rows }, Some(r)) = (&e, to.referee.as_mut()) {
                 r.junk_arrived(*rows);
             }
+            if let (Some(effect), Some(s)) = (e.effect(), to.shadow.as_mut()) {
+                s.incoming(effect);
+            }
             to.send(ServerMsg::Incoming(e));
         }
         Driver::Bot(robot) => {
@@ -418,10 +440,24 @@ fn deliver(to: &mut Side, e: BoardEvent) {
     }
 }
 
-/// A message from player `i` at game time `t`, after its referee's say.
-fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64) {
+/// A message from player `i` at game time `t`, after its referee's say. `clock`: the most
+/// game time their board can have run. Their shadow board, if any, sees it first.
+fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64, clock: f64, speed: f64) {
     if sides[i].over {
         return; // a board that already topped out keeps its final score
+    }
+    if let Some(s) = sides[i].shadow.as_mut() {
+        match &m {
+            ClientMsg::Placed(p) => s.placed(p, clock, speed),
+            ClientMsg::Event(e) => {
+                if let Some(effect) = e.effect() {
+                    s.event(effect);
+                }
+            }
+            ClientMsg::PieceLocked(b) => s.report(b.score, b.lines, b.over),
+            ClientMsg::ToppedOut { .. } => s.topped_out(),
+            _ => {}
+        }
     }
     let Some(referee) = sides[i].referee.as_mut() else {
         return;
@@ -454,7 +490,7 @@ fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64) {
                 refuse(room, &mut sides[i], i, "topped_out score");
             }
         }
-        ClientMsg::JoinQueue { .. } | ClientMsg::Leave | ClientMsg::Resume { .. } => {}
+        ClientMsg::Placed(_) | ClientMsg::JoinQueue { .. } | ClientMsg::Leave | ClientMsg::Resume { .. } => {}
     }
     release(room, sides, i, t);
 }
@@ -499,6 +535,7 @@ mod tests {
     use super::super::{protocol::DeckData, Lobby};
     use super::*;
     use crate::play::protocol::TrophyChange;
+    use crate::sim::board::Effect;
 
     /// A seat as the connection makes it, for a game of this protocol version.
     fn raw_seat(name: &str, protocol: u32) -> (Seat, mpsc::Sender<(u64, ClientMsg)>, mpsc::Receiver<Out>) {
@@ -988,6 +1025,83 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(31)).await;
         let (out, _) = mpsc::channel(16);
         assert!(!lobby.rejoin(&room_id, token, 0, out, mpsc::channel(1).1).await);
+    }
+
+    /// A protocol 4 game against the bot, as main.gd plays it: each lock as `placed`, then
+    /// that frame's effects and board. The room's replay agrees with every report; made-up
+    /// scores are noticed.
+    #[tokio::test(start_paused = true)]
+    async fn a_protocol_4_game_is_replayed() {
+        for cheat in [false, true] {
+            let cfg = Config { max_secs: 120.0, bot_stage: 50, ..fast() }; // a bot that sends junk
+            let (s, to_room, mut rx) = raw_seat("ann", 4);
+            start(cfg.clone(), Rooms::default(), s, None);
+            let Some((_, ServerMsg::MatchStart { seed, room_id, .. })) = rx.recv().await else { panic!("match_start") };
+            let mut board = Board::new(seed.parse().unwrap());
+            board.passives = false;
+            board.record = true;
+            let mut bot = Bot::for_stage(50, 7);
+            let mut shown = (-1, false, -1, -1);
+            let mut seq = 0;
+            let mut send = |m: ClientMsg| {
+                seq += 1;
+                (seq, m)
+            };
+            let dt = TICK.as_secs_f64() * cfg.speed;
+            let mut got_junk = 0;
+            'play: loop {
+                tokio::time::sleep(TICK).await;
+                while let Ok((_, m)) = rx.try_recv() {
+                    match m {
+                        ServerMsg::Incoming(e) => {
+                            if let Some(effect) = e.effect() {
+                                got_junk += matches!(effect, Effect::Junk(_)) as i32;
+                                board.apply(effect);
+                            }
+                        }
+                        ServerMsg::MatchEnd { .. } => break 'play,
+                        _ => {}
+                    }
+                }
+                board.update(dt);
+                bot.update(&mut board, dt);
+                let mut out = Vec::new();
+                for p in board.placed.drain(..) {
+                    out.push(send(ClientMsg::Placed(p)));
+                }
+                for e in board.outbox.drain(..) {
+                    out.push(send(ClientMsg::Event(BoardEvent::from_effect(e))));
+                }
+                board.fired.clear();
+                let now = (board.piece_id, board.over, board.pending_garbage, board.score);
+                if now != shown {
+                    shown = now;
+                    let score = board.score + if cheat && board.piece_id > 20 { 5000 } else { 0 };
+                    out.push(send(ClientMsg::PieceLocked(BoardState {
+                        grid: board.colors(),
+                        score,
+                        lines: board.lines,
+                        pending_junk: board.pending_garbage,
+                        over: board.over,
+                        redline: 0,
+                    })));
+                    if board.over {
+                        out.push(send(ClientMsg::ToppedOut { score }));
+                    }
+                }
+                for m in out {
+                    to_room.send(m).await.unwrap();
+                }
+            }
+            assert!(got_junk > 0 && board.piece_id > 30, "a real match: {} pieces, {got_junk} junk", board.piece_id);
+            let shadows = SHADOWS.lock().unwrap();
+            let (_, shadow) = shadows.iter().find(|(id, _)| *id == room_id).expect("the room ended");
+            if cheat {
+                assert!(shadow[0].ends_with(" off") && shadow[1] == "-", "every made-up score counts: {shadow:?}");
+            } else {
+                assert_eq!(shadow, &["ok", "-"]);
+            }
+        }
     }
 
     /// Protocol 2 and 3 in one match: each gets its own kind of messages, and a protocol 2
