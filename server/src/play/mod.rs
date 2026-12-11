@@ -23,6 +23,8 @@
 //!   MATCH_START_IN          3      seconds between match_start and play (the VS screen)
 //!   MATCH_MAX_SECS          600    game seconds before the higher score wins
 //!   MATCH_SPEED             1      debug only: boards run this many times faster
+//!   RECONNECT_SECS          20     real seconds a dropped player (protocol 3) has to come back;
+//!                                  0: a drop is a loss at once
 
 pub mod protocol;
 pub mod referee;
@@ -55,7 +57,12 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::sim::Deck;
-use protocol::{ClientMsg, DeckData, ServerMsg, TrophyChange, PROTOCOL_VERSION};
+use protocol::{ClientMsg, DeckData, ServerMsg, TrophyChange, OLDEST_PROTOCOL, PROTOCOL_VERSION};
+
+/// A message to a player's connection, with its seq (0: none).
+pub type Out = (u64, ServerMsg);
+/// A player's messages to the room, with their seq (0: none).
+pub type Inbox = mpsc::Receiver<(u64, ClientMsg)>;
 
 /// Saves a player's match result (trophies, online_played) once the room decided it, even
 /// when they already left; answers their trophies, or None when it couldn't be saved.
@@ -75,6 +82,8 @@ const WRITE_LIMIT: Duration = Duration::from_secs(5);
 /// Messages a player may send a second, and in one burst (times the match speed).
 const MESSAGES_PER_SEC: f64 = 20.0;
 const MESSAGE_BURST: f64 = 40.0;
+/// Protocol 3: `alive` after this long with nothing else sent.
+const ALIVE_EVERY: Duration = Duration::from_secs(2);
 
 /// A token bucket for one connection's messages.
 struct Bucket {
@@ -127,6 +136,7 @@ pub struct Config {
     pub start_in: f64,
     pub max_secs: f64,
     pub speed: f64,
+    pub reconnect_secs: f64,
 }
 
 impl Default for Config {
@@ -139,6 +149,7 @@ impl Default for Config {
             start_in: 3.0,
             max_secs: 600.0,
             speed: 1.0,
+            reconnect_secs: 20.0,
         }
     }
 }
@@ -162,6 +173,7 @@ impl Config {
             start_in: var::<f64>("MATCH_START_IN").unwrap_or(d.start_in).clamp(0.0, 10.0),
             max_secs: var::<f64>("MATCH_MAX_SECS").unwrap_or(d.max_secs).clamp(10.0, 3600.0),
             speed: var::<f64>("MATCH_SPEED").unwrap_or(d.speed).clamp(0.25, 16.0),
+            reconnect_secs: var::<f64>("RECONNECT_SECS").unwrap_or(d.reconnect_secs).clamp(0.0, 120.0),
         }
     }
 }
@@ -173,8 +185,10 @@ pub struct Seat {
     pub deck_data: DeckData,
     /// What `Deck::check` made of it: the referee reads the skills and passives.
     pub deck: Deck,
-    pub out: mpsc::Sender<ServerMsg>,
-    pub inbox: mpsc::Receiver<ClientMsg>,
+    /// The game's protocol version (2 or 3): 3 can reconnect.
+    pub protocol: u32,
+    pub out: mpsc::Sender<Out>,
+    pub inbox: Inbox,
     /// None in tests: nothing is saved.
     pub record: Option<Recorder>,
 }
@@ -182,7 +196,7 @@ pub struct Seat {
 impl Seat {
     /// Queues a message; false when the connection is gone or too far behind.
     pub fn send(&self, m: ServerMsg) -> bool {
-        self.out.try_send(m).is_ok()
+        self.out.try_send((0, m)).is_ok()
     }
 }
 
@@ -192,6 +206,7 @@ pub struct Lobby {
     /// Each connected account's newest connection: its number and how to tell it to end.
     connected: Mutex<HashMap<Uuid, (u64, oneshot::Sender<()>)>>,
     next_connection: AtomicU64,
+    rooms: room::Rooms,
 }
 
 impl Lobby {
@@ -201,6 +216,7 @@ impl Lobby {
             waiting: Mutex::new(None),
             connected: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
+            rooms: room::Rooms::default(),
         })
     }
 
@@ -221,10 +237,11 @@ impl Lobby {
         seat.send(ServerMsg::Queued { bots: self.cfg.bots });
         if self.cfg.bots {
             let cfg = self.cfg.clone();
+            let rooms = self.rooms.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(cfg.bot_delay).await;
                 if !seat.out.is_closed() {
-                    room::start(cfg, seat, None);
+                    room::start(cfg, rooms, seat, None);
                 }
             });
             return;
@@ -232,10 +249,23 @@ impl Lobby {
         let mut waiting = self.waiting.lock().unwrap();
         match waiting.take() {
             Some(first) if !first.out.is_closed() => {
-                room::start(self.cfg.clone(), first, Some(seat));
+                room::start(self.cfg.clone(), self.rooms.clone(), first, Some(seat));
             }
             _ => *waiting = Some(seat),
         }
+    }
+
+    /// Hands a new connection to a running room's seat (`resume`); false when the room is
+    /// gone or the token isn't one of its seats'.
+    async fn rejoin(&self, room_id: &str, token: String, got: u64, out: mpsc::Sender<Out>, inbox: Inbox) -> bool {
+        let Some(room) = self.rooms.lock().unwrap().get(room_id).cloned() else {
+            return false;
+        };
+        let (reply, answer) = oneshot::channel();
+        if room.send(room::Control::Rejoin { token, got, out, inbox, reply }).await.is_err() {
+            return false;
+        }
+        matches!(tokio::time::timeout(Duration::from_secs(5), answer).await, Ok(Ok(true)))
     }
 }
 
@@ -283,15 +313,20 @@ async fn write(socket: &mut WebSocket, m: Message) -> bool {
 }
 
 async fn send(socket: &mut WebSocket, m: &ServerMsg) -> bool {
-    let text = serde_json::to_string(m).expect("messages serialize");
-    write(socket, Message::Text(text.into())).await
+    send_numbered(socket, 0, m).await
+}
+
+async fn send_numbered(socket: &mut WebSocket, seq: u64, m: &ServerMsg) -> bool {
+    write(socket, Message::Text(protocol::to_text(seq, m).into())).await
 }
 
 /// One player's connection: reads their messages into the room, writes the room's to them.
 async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uuid, login: String) {
     let (_connected, mut taken_over) = lobby.connect(id);
-    let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(QUEUE);
-    let mut to_room: Option<mpsc::Sender<ClientMsg>> = None;
+    let (out_tx, mut out_rx) = mpsc::channel::<Out>(QUEUE);
+    let mut to_room: Option<mpsc::Sender<(u64, ClientMsg)>> = None;
+    let mut protocol = 0; // the game's, once it joined or resumed
+    let mut last_sent = Instant::now();
     let mut heard = Instant::now();
     let mut silent = false;
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -316,7 +351,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                         break;
                     }
                 }
-                let msg = match serde_json::from_str::<ClientMsg>(&text) {
+                let (seq, msg) = match protocol::from_text(&text) {
                     Ok(m) => m,
                     Err(_) => {
                         send(&mut socket, &error("bad_message", "The game sent a message the server can't read")).await;
@@ -325,7 +360,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                 };
                 match (msg, &to_room) {
                     (ClientMsg::JoinQueue { protocol_version, deck }, None) => {
-                        if protocol_version != PROTOCOL_VERSION {
+                        if !(OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol_version) {
                             send(&mut socket, &error("old_version", "Please update the game to play online")).await;
                             break;
                         }
@@ -338,24 +373,49 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                         };
                         let (in_tx, in_rx) = mpsc::channel(QUEUE);
                         to_room = Some(in_tx);
+                        protocol = protocol_version;
                         let db = db.clone();
                         let record: Recorder = Box::new(move |r| Box::pin(crate::progress::routes::record_online_match(db, id, r)));
-                        lobby.join(Seat { name: login.clone(), deck_data: deck, deck: checked, out: out_tx.clone(), inbox: in_rx, record: Some(record) });
+                        lobby.join(Seat {
+                            name: login.clone(),
+                            deck_data: deck,
+                            deck: checked,
+                            protocol,
+                            out: out_tx.clone(),
+                            inbox: in_rx,
+                            record: Some(record),
+                        });
                     }
-                    (ClientMsg::JoinQueue { .. }, Some(_)) => {}
+                    (ClientMsg::Resume { room_id, token, got }, None) => {
+                        let (in_tx, in_rx) = mpsc::channel(QUEUE);
+                        if !lobby.rejoin(&room_id, token, got, out_tx.clone(), in_rx).await {
+                            send(&mut socket, &error("cant_resume", "The match is over")).await;
+                            break;
+                        }
+                        to_room = Some(in_tx);
+                        protocol = PROTOCOL_VERSION;
+                    }
+                    (ClientMsg::JoinQueue { .. } | ClientMsg::Resume { .. }, Some(_)) => {}
                     (m, Some(tx)) => {
-                        if tx.send(m).await.is_err() {
+                        if tx.send((seq, m)).await.is_err() {
                             break; // the room is gone
                         }
                     }
                     (_, None) => {}
                 }
             }
-            Some(out) = out_rx.recv() => {
+            Some((seq, out)) = out_rx.recv() => {
                 let last = matches!(out, ServerMsg::MatchEnd { .. }); // the room saved the result
-                if !send(&mut socket, &out).await || last {
+                if !send_numbered(&mut socket, seq, &out).await || last {
                     break;
                 }
+                last_sent = Instant::now();
+            }
+            _ = tokio::time::sleep_until(last_sent + ALIVE_EVERY), if protocol >= 3 => {
+                if !send(&mut socket, &ServerMsg::Alive).await {
+                    break;
+                }
+                last_sent = Instant::now();
             }
             _ = ping.tick() => {
                 if !write(&mut socket, Message::Ping(Default::default())).await {

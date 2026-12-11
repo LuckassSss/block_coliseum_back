@@ -4,13 +4,16 @@
 //!
 //! Client -> server
 //!   join_queue    {protocol_version, deck: {version: 1, skins: [9 look ids]}}
+//!   resume        {room_id, token, got}: (3) instead of join_queue, back into a running match
+//!                 after a lost connection; got = the last server seq the game read
 //!   piece_locked  BoardState: after every piece locks, and when junk arrives or the board tops out
 //!   event         BoardEvent: an effect on the opponent (junk, freeze, rush) or a skill that fired
 //!   topped_out    {score}: the board is out; its score is final
 //!   leave         {}: give up (a loss)
 //! Server -> client
 //!   queued        {bots}: waiting for an opponent (a bot when `bots`)
-//!   match_start   {room_id, seed (u64 as a decimal string), start_in, you, opponent, rules}:
+//!   match_start   {room_id, seed (u64 as a decimal string), start_in, you, opponent, rules,
+//!                 resume (3)}: resume is this seat's secret for `resume`;
 //!                 play begins start_in real seconds later (the VS screen); until then the
 //!                 room ignores everything but leaving
 //!   opponent_board BoardState
@@ -19,6 +22,21 @@
 //!                 trophies?: {change, total}}: trophies only when they were saved (a database
 //!                 error leaves it out); older games ignore it, so no new protocol version
 //!   error         {code, message}: message is for the player; the server closes after some codes
+//!   resumed       {got} (3): back in the match; got = the last client seq the room read. The
+//!                 game sends again what came after it (events, topped_out, its latest board).
+//!                 Then the room sends what the game missed: every incoming and match_end
+//!                 after the game's got, and the latest opponent_board.
+//!   opponent_away {secs} (3): the opponent's connection dropped; they have secs to come back
+//!   opponent_back (3)
+//!   alive         (3): sent when the server sent nothing else for 2 s, so the game can tell
+//!                 a dead connection (Godot can't see WebSocket pings)
+//!
+//! Protocol 3 adds `seq` (1, 2, ...) next to type and payload: on the room's messages to the
+//! game, and on the game's piece_locked, event and topped_out. Each side skips a seq it
+//! already read. When a protocol 3 player's connection drops during play, the room waits
+//! RECONNECT_SECS for a `resume` before it counts as a loss. Protocol 2 players get none of
+//! this (no seq, resume, alive, opponent_away/back); their drop is a loss at once. The server
+//! speaks the current protocol and the one before it, and the two can meet in one match.
 //!
 //! One match per connection: after match_end the server closes it. Connect again to play again.
 //! The server pings every 5 s and closes a connection it hears nothing from for 15 s. A newer
@@ -38,7 +56,11 @@ use crate::sim::{
 
 /// 2: match_start has start_in. A version 1 game would play through the countdown, with
 /// its pieces dropped, so it is asked to update.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: seq, resume, alive, opponent_away/back (reconnecting).
+pub const PROTOCOL_VERSION: u32 = 3;
+/// The oldest version still accepted: always the one before, so the server can be deployed
+/// before the game reaches players.
+pub const OLDEST_PROTOCOL: u32 = PROTOCOL_VERSION - 1;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -48,13 +70,23 @@ pub enum ClientMsg {
     Event(BoardEvent),
     ToppedOut { score: i64 },
     Leave,
+    Resume { room_id: String, token: String, got: u64 },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerMsg {
     Queued { bots: bool },
-    MatchStart { room_id: String, seed: String, start_in: f64, you: PlayerInfo, opponent: PlayerInfo, rules: Rules },
+    MatchStart {
+        room_id: String,
+        seed: String,
+        start_in: f64,
+        you: PlayerInfo,
+        opponent: PlayerInfo,
+        rules: Rules,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
+    },
     OpponentBoard(BoardState),
     Incoming(BoardEvent),
     MatchEnd {
@@ -66,6 +98,27 @@ pub enum ServerMsg {
         trophies: Option<TrophyChange>,
     },
     Error { code: String, message: String },
+    Resumed { got: u64 },
+    OpponentAway { secs: f64 },
+    OpponentBack,
+    Alive,
+}
+
+/// A message to the game as text: with its seq when it has one (0: none).
+pub fn to_text(seq: u64, m: &ServerMsg) -> String {
+    if seq == 0 {
+        return serde_json::to_string(m).expect("messages serialize");
+    }
+    let mut v = serde_json::to_value(m).expect("messages serialize");
+    v["seq"] = seq.into();
+    v.to_string()
+}
+
+/// A message from the game and its seq (0: none).
+pub fn from_text(text: &str) -> Result<(u64, ClientMsg), serde_json::Error> {
+    let mut v: serde_json::Value = serde_json::from_str(text)?;
+    let seq = v.as_object_mut().and_then(|o| o.remove("seq")).and_then(|s| s.as_u64()).unwrap_or(0);
+    Ok((seq, serde_json::from_value(v)?))
 }
 
 /// A player's trophies after a match: how many it added (negative: lost) and the new total.
@@ -96,6 +149,9 @@ pub struct Rules {
     pub max_secs: f64,
     /// Debug: how much faster than real time boards run (1 in real matches).
     pub speed: f64,
+    /// (3) Real seconds a dropped player has to come back (0: a drop is a loss at once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_secs: Option<f64>,
 }
 
 /// What the opponent's mini board shows: 9x18 colors (0 empty, 1-9 a shape's color,
@@ -246,9 +302,15 @@ mod tests {
             start_in: 3.0,
             you: PlayerInfo { name: "me".into(), is_bot: false, deck: DeckData { version: 1, skins: vec![] } },
             opponent: PlayerInfo { name: "Bot".into(), is_bot: true, deck: DeckData { version: 1, skins: vec![] } },
-            rules: Rules { gem_passives: false, max_secs: 600.0, speed: 1.0 },
+            rules: Rules { gem_passives: false, max_secs: 600.0, speed: 1.0, reconnect_secs: None },
+            resume: None,
         };
         let v = serde_json::to_value(&start).unwrap();
+        // A protocol 2 game gets exactly what it always did.
+        let keys: Vec<&String> = v["payload"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["opponent", "room_id", "rules", "seed", "start_in", "you"]);
+        assert_eq!(v["payload"]["rules"], json!({"gem_passives": false, "max_secs": 600.0, "speed": 1.0}));
+        assert!(v.get("seq").is_none());
         assert_eq!(v["type"], "match_start");
         assert_eq!(v["payload"]["seed"], "18446744073709551615", "the seed is a string: JSON numbers lose bits");
         assert_eq!(v["payload"]["opponent"]["is_bot"], true);
@@ -260,6 +322,27 @@ mod tests {
         );
         let inc = ServerMsg::Incoming(BoardEvent::Junk { rows: 2 });
         assert_eq!(serde_json::to_value(&inc).unwrap(), json!({"type": "incoming", "payload": {"kind": "junk", "rows": 2}}));
+        let text: serde_json::Value = serde_json::from_str(&to_text(7, &inc)).unwrap();
+        assert_eq!(text, json!({"type": "incoming", "payload": {"kind": "junk", "rows": 2}, "seq": 7}));
+        assert_eq!(to_text(0, &inc), serde_json::to_string(&inc).unwrap(), "no seq for protocol 2");
+        assert_eq!(serde_json::to_value(ServerMsg::Alive).unwrap(), json!({"type": "alive"}));
+        assert_eq!(serde_json::to_value(ServerMsg::OpponentBack).unwrap(), json!({"type": "opponent_back"}));
+        assert_eq!(
+            serde_json::to_value(ServerMsg::OpponentAway { secs: 20.0 }).unwrap(),
+            json!({"type": "opponent_away", "payload": {"secs": 20.0}})
+        );
+        assert_eq!(serde_json::to_value(ServerMsg::Resumed { got: 3 }).unwrap(), json!({"type": "resumed", "payload": {"got": 3}}));
+    }
+
+    #[test]
+    fn reads_seq_and_resume() {
+        let (seq, m) = from_text(r#"{"type": "topped_out", "payload": {"score": 5}, "seq": 12}"#).unwrap();
+        assert!(seq == 12 && matches!(m, ClientMsg::ToppedOut { score: 5 }));
+        let (seq, m) = from_text(r#"{"type": "leave"}"#).unwrap();
+        assert!(seq == 0 && matches!(m, ClientMsg::Leave));
+        let (_, m) = from_text(r#"{"type": "resume", "payload": {"room_id": "r", "token": "t", "got": 4}}"#).unwrap();
+        assert!(matches!(m, ClientMsg::Resume { ref room_id, got: 4, .. } if room_id == "r"));
+        assert!(from_text("[1]").is_err());
     }
 
     #[test]
