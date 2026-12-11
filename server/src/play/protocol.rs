@@ -10,7 +10,9 @@
 //!   leave         {}: give up (a loss)
 //! Server -> client
 //!   queued        {bots}: waiting for an opponent (a bot when `bots`)
-//!   match_start   {room_id, seed (u64 as a decimal string), you, opponent, rules}
+//!   match_start   {room_id, seed (u64 as a decimal string), start_in, you, opponent, rules}:
+//!                 play begins start_in real seconds later (the VS screen); until then the
+//!                 room ignores everything but leaving
 //!   opponent_board BoardState
 //!   incoming      BoardEvent: apply it to your board (skill_fired: show it on theirs)
 //!   match_end     {result: win|loss|draw, reason: score|timeout|disconnect, your_score, opponent_score}
@@ -25,7 +27,9 @@ use crate::sim::{
     Outcome,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: match_start has start_in. A version 1 game would play through the countdown, with
+/// its pieces dropped, so it is asked to update.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -41,7 +45,7 @@ pub enum ClientMsg {
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerMsg {
     Queued { bots: bool },
-    MatchStart { room_id: String, seed: String, you: PlayerInfo, opponent: PlayerInfo, rules: Rules },
+    MatchStart { room_id: String, seed: String, start_in: f64, you: PlayerInfo, opponent: PlayerInfo, rules: Rules },
     OpponentBoard(BoardState),
     Incoming(BoardEvent),
     MatchEnd { result: Outcome, reason: EndReason, your_score: i64, opponent_score: i64 },
@@ -216,6 +220,7 @@ mod tests {
         let start = ServerMsg::MatchStart {
             room_id: "r".into(),
             seed: u64::MAX.to_string(),
+            start_in: 3.0,
             you: PlayerInfo { name: "me".into(), is_bot: false, deck: DeckData { version: 1, skins: vec![] } },
             opponent: PlayerInfo { name: "Bot".into(), is_bot: true, deck: DeckData { version: 1, skins: vec![] } },
             rules: Rules { gem_passives: false, max_secs: 600.0, speed: 1.0 },
@@ -224,6 +229,7 @@ mod tests {
         assert_eq!(v["type"], "match_start");
         assert_eq!(v["payload"]["seed"], "18446744073709551615", "the seed is a string: JSON numbers lose bits");
         assert_eq!(v["payload"]["opponent"]["is_bot"], true);
+        assert_eq!(v["payload"]["start_in"], 3.0);
         let end = ServerMsg::MatchEnd { result: Outcome::Draw, reason: EndReason::Timeout, your_score: 3, opponent_score: 3 };
         assert_eq!(
             serde_json::to_value(&end).unwrap(),

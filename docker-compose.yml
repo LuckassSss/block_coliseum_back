@@ -45,6 +45,7 @@ services:
       BOT_STAGE: ${BOT_STAGE:-10}                             # the bot plays like this campaign stage, 1..50
       BOT_DELAY_MS: ${BOT_DELAY_MS:-1500}                     # "searching" time before the bot joins
       ONLINE_GEM_PASSIVES: ${ONLINE_GEM_PASSIVES:-false}      # gem skins' passives online (off for now)
+      MATCH_START_IN: ${MATCH_START_IN:-3}                    # VS screen: seconds from match_start to play
       MATCH_MAX_SECS: ${MATCH_MAX_SECS:-600}                  # then the higher score wins
       MATCH_SPEED: ${MATCH_SPEED:-1}                          # debug only: boards run faster (keep 1 on the server)
     # Only on 127.0.0.1: the internet reaches the server through Caddy (HTTPS) only.

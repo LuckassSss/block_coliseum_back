@@ -10,6 +10,7 @@
 //!   BOT_STAGE               10     the bot plays like this campaign stage (1..50)
 //!   BOT_DELAY_MS            1500   "searching" time before the bot joins
 //!   ONLINE_GEM_PASSIVES     false  gem skins' passives in online matches
+//!   MATCH_START_IN          3      seconds between match_start and play (the VS screen)
 //!   MATCH_MAX_SECS          600    game seconds before the higher score wins
 //!   MATCH_SPEED             1      debug only: boards run this many times faster
 
@@ -48,6 +49,8 @@ pub struct Config {
     pub bot_stage: u32,
     pub bot_delay: Duration,
     pub gem_passives: bool,
+    /// Real seconds from match_start until play begins: both games show the VS screen.
+    pub start_in: f64,
     pub max_secs: f64,
     pub speed: f64,
 }
@@ -59,6 +62,7 @@ impl Default for Config {
             bot_stage: 10,
             bot_delay: Duration::from_millis(1500),
             gem_passives: false,
+            start_in: 3.0,
             max_secs: 600.0,
             speed: 1.0,
         }
@@ -81,6 +85,7 @@ impl Config {
             bot_stage: var::<u32>("BOT_STAGE").unwrap_or(d.bot_stage).clamp(1, 50),
             bot_delay: var("BOT_DELAY_MS").map(Duration::from_millis).unwrap_or(d.bot_delay),
             gem_passives: var("ONLINE_GEM_PASSIVES").unwrap_or(d.gem_passives),
+            start_in: var::<f64>("MATCH_START_IN").unwrap_or(d.start_in).clamp(0.0, 10.0),
             max_secs: var::<f64>("MATCH_MAX_SECS").unwrap_or(d.max_secs).clamp(10.0, 3600.0),
             speed: var::<f64>("MATCH_SPEED").unwrap_or(d.speed).clamp(0.25, 16.0),
         }

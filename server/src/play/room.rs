@@ -1,6 +1,7 @@
 //! A match room: one task per match. It passes each player's board and effects to the
 //! other, plays the bot's board when one side is a bot, and decides the result with
-//! the online win rule (`sim::outcome`). Phase 1 trusts what players report about their
+//! the online win rule (`sim::outcome`). Play begins `start_in` seconds after match_start;
+//! until then only leaving counts. Phase 1 trusts what players report about their
 //! own boards; the server only refuses messages no game could send.
 
 use std::time::Duration;
@@ -112,12 +113,15 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
         sides[i].send(ServerMsg::MatchStart {
             room_id: room_id.clone(),
             seed: seed.to_string(),
+            start_in: cfg.start_in,
             you: sides[i].info.clone(),
             opponent: sides[1 - i].info.clone(),
             rules: rules.clone(),
         });
     }
 
+    // The countdown (VS screens): no game time, no bot, and players' boards are not sent on.
+    let play_at = tokio::time::Instant::now() + Duration::from_secs_f64(cfg.start_in);
     let dt = TICK.as_secs_f64() * cfg.speed;
     let mut game_time = 0.0;
     let mut ticker = tokio::time::interval(TICK);
@@ -125,6 +129,9 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
     let (result, reason) = loop {
         tokio::select! {
             _ = ticker.tick() => {
+                if tokio::time::Instant::now() < play_at {
+                    continue;
+                }
                 game_time += dt;
                 for i in 0..2 {
                     step_bot(&mut sides, i, dt);
@@ -140,6 +147,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                         // the player who left loses; result is from side 0's view
                         break (if i == 0 { Outcome::Loss } else { Outcome::Win }, EndReason::Disconnect);
                     }
+                    Some(_) if tokio::time::Instant::now() < play_at => {} // too early: dropped
                     Some(m) => from_player(&mut sides, i, m),
                 }
             }
@@ -261,7 +269,7 @@ mod tests {
     }
 
     fn fast() -> Config {
-        Config { speed: 8.0, bot_delay: Duration::from_millis(10), ..Config::default() }
+        Config { speed: 8.0, bot_delay: Duration::from_millis(10), start_in: 0.0, ..Config::default() }
     }
 
     /// Reads messages until match_end, returning it and how many opponent boards came.
@@ -355,6 +363,53 @@ mod tests {
             assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Draw, reason: EndReason::Score, .. }), "same score: draw");
         }
         drop(to_b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_countdown_drops_early_pieces() {
+        let lobby = Lobby::new(Config { bots: false, start_in: 3.0, ..fast() });
+        let (a, to_a, mut rx_a) = seat("ann");
+        let (b, to_b, mut rx_b) = seat("bob");
+        lobby.join(a);
+        lobby.join(b);
+        for rx in [&mut rx_a, &mut rx_b] {
+            assert!(matches!(rx.recv().await, Some(ServerMsg::Queued { .. })));
+            let Some(ServerMsg::MatchStart { start_in, .. }) = rx.recv().await else { panic!() };
+            assert_eq!(start_in, 3.0);
+        }
+        // During the countdown: a big board and a top-out from ann, and an effect. All dropped.
+        let state = BoardState { grid: vec![0; 162], score: 9_999, lines: 9, pending_junk: 0, over: false, redline: 0 };
+        to_a.send(ClientMsg::PieceLocked(state)).await.unwrap();
+        to_a.send(ClientMsg::Event(BoardEvent::Freeze { secs: 1.5 })).await.unwrap();
+        to_a.send(ClientMsg::ToppedOut { score: 9_999 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3100)).await;
+        assert!(rx_b.try_recv().is_err(), "bob heard nothing of ann during the countdown");
+        // After it, the scores that count: bob wins 300 to 100.
+        to_a.send(ClientMsg::ToppedOut { score: 100 }).await.unwrap();
+        to_b.send(ClientMsg::ToppedOut { score: 300 }).await.unwrap();
+        let (end, _, _) = until_end(&mut rx_b).await;
+        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Win, your_score: 300, opponent_score: 100, .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_starts_after_the_countdown() {
+        let cfg = Config { start_in: 3.0, max_secs: 10.0, speed: 1.0, ..fast() };
+        let (s, _to_room, mut rx) = seat("ann");
+        start(cfg, s, None);
+        assert!(matches!(rx.recv().await, Some(ServerMsg::MatchStart { .. })));
+        let t0 = tokio::time::Instant::now();
+        let mut first_board = None;
+        let end = loop {
+            match rx.recv().await.expect("the room ends with match_end") {
+                m @ ServerMsg::MatchEnd { .. } => break m,
+                ServerMsg::OpponentBoard(_) if first_board.is_none() => first_board = Some(t0.elapsed()),
+                _ => {}
+            }
+        };
+        let took = t0.elapsed().as_secs_f64();
+        assert!(first_board.unwrap() >= Duration::from_secs(3), "the bot waited for the countdown");
+        assert!((12.95..13.5).contains(&took), "3 s countdown + 10 s match (16 ms ticks), took {took}");
+        assert!(matches!(end, ServerMsg::MatchEnd { reason: EndReason::Timeout, .. }));
     }
 
     #[tokio::test(start_paused = true)]
