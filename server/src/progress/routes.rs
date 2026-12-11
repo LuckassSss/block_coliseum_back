@@ -9,7 +9,8 @@
 //! POST /v1/quests/daily/bonus       -> {profile, paid}
 //! POST /v1/missions/claim           {stat, tier} -> {profile, paid}
 //! POST /v1/shop/buy                 {item} -> {profile, paid}
-//! PUT  /v1/deck                     {skins, board} -> {profile}
+//! PUT  /v1/deck                     {skins, board} -> {profile}   (edits the active preset)
+//! PUT  /v1/deck/active              {preset} -> {profile}
 //! POST /v1/profile/import           {Import} -> {profile, paid, clamped: [field]}
 //!
 //! Import takes the phone's local progress into an empty account, once (409 not_empty or
@@ -46,6 +47,7 @@ pub fn router(db: PgPool) -> Router {
         .route("/v1/missions/claim", post(claim_mission))
         .route("/v1/shop/buy", post(buy))
         .route("/v1/deck", put(set_deck))
+        .route("/v1/deck/active", put(select_deck))
         .route("/v1/profile/import", post(import))
         .with_state(db)
 }
@@ -68,6 +70,8 @@ type Row = (
     bool,
     bool,
     i64,
+    Jsonb<Vec<Vec<String>>>,
+    i16,
 );
 
 /// The player's profile, locked until the transaction ends; made on first use.
@@ -78,7 +82,8 @@ async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profi
         .await?;
     let r: Row = sqlx::query_as(
         "SELECT coins, gems, beaten, main_claimed, mission_tiers, stats, deck, board_skin,
-                daily_date::text, daily, daily_bonus, imported_at IS NOT NULL, version
+                daily_date::text, daily, daily_bonus, imported_at IS NOT NULL, version,
+                decks, active_deck
          FROM profiles WHERE player_id = $1 FOR UPDATE",
     )
     .bind(player)
@@ -88,14 +93,16 @@ async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profi
         .bind(player)
         .fetch_all(&mut **tx)
         .await?;
-    let mut p = Profile {
+    let (decks, active_deck) = Profile::stored_decks(r.6 .0, r.13 .0, r.14.max(0) as usize);
+    let p = Profile {
         coins: r.0,
         gems: r.1,
         beaten: r.2 as usize,
         main_claimed: r.3 as usize,
         mission_tiers: r.4 .0,
         stats: r.5 .0,
-        deck: r.6 .0,
+        decks,
+        active_deck,
         board: r.7,
         daily_date: r.8,
         daily: r.9 .0,
@@ -103,9 +110,6 @@ async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profi
         owned,
         imported: r.11,
     };
-    if p.deck.len() != crate::sim::SLOTS {
-        p.deck = Profile::new().deck; // a new profile's [] is all Default
-    }
     Ok((p, r.12))
 }
 
@@ -115,6 +119,7 @@ async fn save(tx: &mut Transaction<'_, Postgres>, player: Uuid, p: &Profile, ch:
         "UPDATE profiles SET coins = $2, gems = $3, beaten = $4, main_claimed = $5, mission_tiers = $6,
                 stats = $7, deck = $8, board_skin = $9, daily_date = $10::date, daily = $11,
                 daily_bonus = $12, imported_at = CASE WHEN $13 THEN COALESCE(imported_at, now()) END,
+                decks = $14, active_deck = $15,
                 version = version + 1, updated_at = now()
          WHERE player_id = $1 RETURNING version",
     )
@@ -125,12 +130,14 @@ async fn save(tx: &mut Transaction<'_, Postgres>, player: Uuid, p: &Profile, ch:
     .bind(p.main_claimed as i32)
     .bind(Jsonb(&p.mission_tiers))
     .bind(Jsonb(&p.stats))
-    .bind(Jsonb(&p.deck))
+    .bind(Jsonb(p.deck()))
     .bind(&p.board)
     .bind(&p.daily_date)
     .bind(Jsonb(&p.daily))
     .bind(p.daily_bonus)
     .bind(p.imported)
+    .bind(Jsonb(&p.decks))
+    .bind(p.active_deck as i16)
     .fetch_one(&mut **tx)
     .await?;
     for e in &ch.ledger {
@@ -342,6 +349,22 @@ async fn set_deck(
 ) -> Result<Json<Value>, ApiError> {
     let d = body(b)?;
     let Json(mut v) = change(&db, &headers, |p, _| p.set_deck(&d.skins, &d.board)).await?;
+    v.as_object_mut().map(|o| o.remove("paid"));
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct ActiveBody {
+    preset: usize,
+}
+
+async fn select_deck(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+    b: Result<Json<ActiveBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let n = body(b)?.preset;
+    let Json(mut v) = change(&db, &headers, |p, _| p.select_deck(n)).await?;
     v.as_object_mut().map(|o| o.remove("paid"));
     Ok(Json(v))
 }

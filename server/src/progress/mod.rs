@@ -21,6 +21,9 @@ use crate::sim::{
     Deck, SLOTS,
 };
 
+/// Deck presets a player keeps; the active one is played (sent in join_queue).
+pub const PRESETS: usize = 3;
+
 /// Limits for campaign reports, which the phone sends and the server can't replay. They
 /// are generous on purpose: they stop impossible numbers, not good players.
 pub mod limits {
@@ -53,7 +56,11 @@ pub struct Import {
     pub stats: BTreeMap<String, i64>,
     /// Items collected; starter skins may be listed too (they are left out).
     pub owned: Vec<String>,
+    /// The active preset (older games send only this).
     pub deck: Vec<String>,
+    /// All presets (newer games); missing or the wrong count: every preset is `deck`.
+    pub decks: Vec<Vec<String>>,
+    pub active_deck: usize,
     pub board: String,
 }
 
@@ -78,8 +85,10 @@ pub struct Profile {
     /// Lifetime counters: played, won, lines, sent, quads, skills, skill_<name>,
     /// best_score, online_played.
     pub stats: BTreeMap<String, i64>,
-    /// A look id per shape.
-    pub deck: Vec<String>,
+    /// Deck presets, `PRESETS` of them, a look id per shape each.
+    pub decks: Vec<Vec<String>>,
+    /// The preset played and edited, an index into `decks`.
+    pub active_deck: usize,
     pub board: String,
     /// The UTC day `daily` was picked for, "2026-12-05".
     pub daily_date: Option<String>,
@@ -255,7 +264,8 @@ impl Profile {
             main_claimed: 0,
             mission_tiers: BTreeMap::new(),
             stats: BTreeMap::new(),
-            deck: vec![c.default_look.clone(); SLOTS],
+            decks: vec![vec![c.default_look.clone(); SLOTS]; PRESETS],
+            active_deck: 0,
             board: c.default_board.clone(),
             daily_date: None,
             daily: Vec::new(),
@@ -263,6 +273,22 @@ impl Profile {
             owned: Vec::new(),
             imported: false,
         }
+    }
+
+    /// The presets as stored: `decks` (the `decks` column) when it holds `PRESETS` decks of
+    /// `SLOTS` looks, else every preset is `deck` (a profile from before presets), else all
+    /// Default (a new profile's `[]`). A bad `active` goes back to 0.
+    pub fn stored_decks(deck: Vec<String>, decks: Vec<Vec<String>>, active: usize) -> (Vec<Vec<String>>, usize) {
+        if decks.len() == PRESETS && decks.iter().all(|d| d.len() == SLOTS) {
+            return (decks, if active < PRESETS { active } else { 0 });
+        }
+        let one = if deck.len() == SLOTS { deck } else { Profile::new().deck().to_vec() };
+        (vec![one; PRESETS], 0)
+    }
+
+    /// The active preset: the deck played.
+    pub fn deck(&self) -> &[String] {
+        &self.decks[self.active_deck]
     }
 
     /// Owns board `id` or block item `look@shape`: a starter, or collected.
@@ -287,7 +313,7 @@ impl Profile {
         match name {
             "beaten" => self.beaten as i64,
             "owned" => self.owned.iter().filter(|id| !Self::free(id)).count() as i64,
-            "deck_skills" => self.deck.iter().filter(|l| c.block(l).is_some_and(|s| !s.skill.is_empty())).count() as i64,
+            "deck_skills" => self.deck().iter().filter(|l| c.block(l).is_some_and(|s| !s.skill.is_empty())).count() as i64,
             _ => self.stats.get(name).copied().unwrap_or(0),
         }
     }
@@ -523,7 +549,7 @@ impl Profile {
         Ok(())
     }
 
-    /// Sets the deck (a look per shape) and the board: real skins, owned.
+    /// Sets the active preset (a look per shape) and the board: real skins, owned.
     pub fn set_deck(&mut self, skins: &[String], board: &str) -> Result<(), ApiError> {
         let c = content();
         Deck::check(skins).map_err(|why| refuse(StatusCode::BAD_REQUEST, "bad_deck", why))?;
@@ -535,8 +561,17 @@ impl Profile {
         if c.skin(board).map(|s| s.kind) != Some(Kind::Board) || !self.owns(board) {
             return Err(refuse(StatusCode::FORBIDDEN, "not_owned", "You don't own this board"));
         }
-        self.deck = skins.to_vec();
+        self.decks[self.active_deck] = skins.to_vec();
         self.board = board.to_string();
+        Ok(())
+    }
+
+    /// Makes preset `n` the one played and edited.
+    pub fn select_deck(&mut self, n: usize) -> Result<(), ApiError> {
+        if n >= PRESETS {
+            return Err(refuse(StatusCode::BAD_REQUEST, "bad_deck", format!("There are {PRESETS} decks")));
+        }
+        self.active_deck = n;
         Ok(())
     }
 
@@ -685,21 +720,27 @@ impl Profile {
         Ok(clamped)
     }
 
-    /// The uploaded deck and board, where owned; Default (and the free board) elsewhere.
+    /// The uploaded presets and board, where owned; Default (and the free board) elsewhere.
+    /// An older game sends one deck: every preset gets it.
     fn import_deck(&mut self, im: &Import, note: &mut impl FnMut(bool, &'static str)) {
         let c = content();
         let fresh = Profile::new();
-        if im.deck.len() == SLOTS && Deck::check(&im.deck).is_ok() {
-            self.deck = im
-                .deck
-                .iter()
-                .enumerate()
-                .map(|(p, look)| if *look == c.default_look || self.owns(&format!("{look}@{p}")) { look.clone() } else { c.default_look.clone() })
-                .collect();
-        } else {
-            self.deck = fresh.deck.clone();
-        }
-        note(self.deck != im.deck, "deck");
+        let given = if im.decks.len() == PRESETS { im.decks.clone() } else { vec![im.deck.clone(); PRESETS] };
+        self.decks = given
+            .iter()
+            .map(|d| {
+                if d.len() == SLOTS && Deck::check(d).is_ok() {
+                    d.iter()
+                        .enumerate()
+                        .map(|(p, look)| if *look == c.default_look || self.owns(&format!("{look}@{p}")) { look.clone() } else { c.default_look.clone() })
+                        .collect()
+                } else {
+                    fresh.deck().to_vec()
+                }
+            })
+            .collect();
+        self.active_deck = if im.decks.len() == PRESETS { im.active_deck.min(PRESETS - 1) } else { 0 };
+        note(self.decks != given || self.active_deck != im.active_deck, "deck");
         let board_ok = c.skin(&im.board).map(|s| s.kind) == Some(Kind::Board) && self.owns(&im.board);
         self.board = if board_ok { im.board.clone() } else { fresh.board };
         note(self.board != im.board, "board");
@@ -773,7 +814,9 @@ impl Profile {
             mission_tiers: self.mission_tiers.clone(),
             stats: self.stats.clone(),
             owned,
-            deck: DeckView { version: 1, skins: self.deck.clone() },
+            deck: DeckView::of(self.deck()),
+            decks: self.decks.iter().map(|d| DeckView::of(d)).collect(),
+            active_deck: self.active_deck,
             board: self.board.clone(),
             daily: self
                 .daily
@@ -794,6 +837,12 @@ impl Profile {
 pub struct DeckView {
     pub version: u32,
     pub skins: Vec<String>,
+}
+
+impl DeckView {
+    fn of(skins: &[String]) -> DeckView {
+        DeckView { version: 1, skins: skins.to_vec() }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -820,7 +869,10 @@ pub struct View {
     pub mission_tiers: BTreeMap<String, usize>,
     pub stats: BTreeMap<String, i64>,
     pub owned: Vec<String>,
+    /// The active preset, for games before presets.
     pub deck: DeckView,
+    pub decks: Vec<DeckView>,
+    pub active_deck: usize,
     pub board: String,
     pub daily: Vec<DailyView>,
     pub daily_bonus: bool,
@@ -979,7 +1031,7 @@ mod tests {
         assert_eq!(code(p.claim_main(&mut ch, 0)), "already_claimed", "sent twice: paid once");
         assert_eq!(p.coins, 50);
         assert_eq!(code(p.claim_main(&mut ch, 1)), "not_ready", "no skill in the deck yet");
-        p.deck[0] = "drill".into();
+        p.decks[0][0] = "drill".into();
         assert_eq!(code(p.claim_main(&mut ch, 1)), "ok");
         assert_eq!(p.gems, 5);
         p.stats.insert("lines".into(), 50);
@@ -1084,7 +1136,50 @@ mod tests {
         assert_eq!(code(p.set_deck(&skins, "midnight")), "not_owned");
         assert_eq!(code(p.set_deck(&skins, "glacier")), "not_owned", "not a board");
         assert_eq!(code(p.set_deck(&skins[..8], "arena")), "bad_deck");
-        assert_eq!((p.deck[7].as_str(), p.board.as_str()), ("glacier", "arena"));
+        assert_eq!((p.deck()[7].as_str(), p.board.as_str()), ("glacier", "arena"));
+    }
+
+    #[test]
+    fn presets_switch_and_edit_the_active_one() {
+        let mut p = Profile::new();
+        p.owned.push("glacier@7".into());
+        assert_eq!((p.decks.len(), p.active_deck), (PRESETS, 0));
+        assert_eq!(code(p.select_deck(2)), "ok");
+        assert_eq!(code(p.set_deck(&deck(&[(7, "glacier")]), "arena")), "ok");
+        assert_eq!(p.decks[2], deck(&[(7, "glacier")]));
+        assert_eq!(p.decks[0], deck(&[]), "other presets stay");
+        assert_eq!(p.stat("deck_skills"), 1, "the active preset counts");
+        assert_eq!(code(p.select_deck(0)), "ok");
+        assert_eq!(p.stat("deck_skills"), 0);
+        assert_eq!(code(p.select_deck(PRESETS)), "bad_deck");
+        assert_eq!(p.active_deck, 0);
+        let v = p.view(DAY, 1);
+        assert_eq!((v.deck.skins.clone(), v.decks.len(), v.active_deck), (deck(&[]), PRESETS, 0));
+        assert_eq!(v.decks[2].skins, deck(&[(7, "glacier")]));
+    }
+
+    #[test]
+    fn a_profile_from_before_presets_migrates() {
+        let old = deck(&[(3, "drill")]);
+        assert_eq!(Profile::stored_decks(old.clone(), vec![], 0), (vec![old.clone(); PRESETS], 0), "the deck goes in every preset");
+        assert_eq!(Profile::stored_decks(vec![], vec![], 0), (Profile::new().decks, 0), "a new profile");
+        let three = vec![deck(&[]), old.clone(), deck(&[])];
+        assert_eq!(Profile::stored_decks(deck(&[]), three.clone(), 1), (three.clone(), 1));
+        assert_eq!(Profile::stored_decks(deck(&[]), three.clone(), 7), (three, 0), "a bad index");
+        assert_eq!(Profile::stored_decks(old.clone(), vec![old.clone()], 0).0.len(), PRESETS, "a short list");
+    }
+
+    #[test]
+    fn an_upload_with_presets_keeps_them() {
+        let mut p = Profile::new();
+        let mut im = honest();
+        im.decks = vec![deck(&[]), deck(&[(7, "glacier")]), deck(&[(1, "glacier")])];
+        im.active_deck = 1;
+        im.deck = im.decks[1].clone();
+        let clamped = p.import(&mut Changes::default(), &im, DAY).unwrap();
+        assert_eq!(clamped, ["deck"], "glacier isn't owned on shape 1");
+        assert_eq!(p.decks, [deck(&[]), deck(&[(7, "glacier")]), deck(&[])]);
+        assert_eq!((p.active_deck, p.deck()), (1, im.decks[1].as_slice()));
     }
 
     fn deck(slots: &[(usize, &str)]) -> Vec<String> {
@@ -1116,6 +1211,7 @@ mod tests {
             owned: vec!["drill@0".into(), "glacier@7".into(), "aegis@0".into(), "midnight".into()],
             deck: deck(&[(0, "aegis"), (3, "drill"), (7, "glacier")]),
             board: "midnight".into(),
+            ..Import::default()
         }
     }
 
@@ -1124,7 +1220,7 @@ mod tests {
         let mut p = Profile::new();
         assert!(p.importable());
         p.stats.insert("online_played".into(), 3);
-        p.deck[0] = "drill".into();
+        p.decks[0][0] = "drill".into();
         assert!(p.importable(), "online matches and a starter deck don't count");
         for change in [
             |p: &mut Profile| p.coins = 1,
@@ -1152,7 +1248,8 @@ mod tests {
         assert_eq!(p.mission_tiers, BTreeMap::from([("beaten".into(), 2), ("lines".into(), 2)]));
         assert_eq!((p.stats["lines"], p.stats["online_played"]), (600, 2), "online matches kept");
         assert_eq!(p.owned, ["glacier@7", "aegis@0", "midnight"], "the starter skin isn't stored");
-        assert_eq!((p.deck.clone(), p.board.as_str()), (im.deck.clone(), "midnight"));
+        assert_eq!((p.deck(), p.board.as_str()), (im.deck.as_slice(), "midnight"));
+        assert_eq!((p.decks.len(), p.decks[2].as_slice()), (PRESETS, im.deck.as_slice()), "an older game's deck goes in every preset");
         assert_eq!(ch.ledger, [Entry { reason: "import".into(), coins: 500, gems: 20, coins_after: 500, gems_after: 20 }]);
         assert!(ch.items.iter().all(|(_, s)| *s == "import") && ch.items.len() == 3);
         assert!(p.imported && !p.importable());
@@ -1206,6 +1303,7 @@ mod tests {
             owned: vec!["glacier@9".into(), "laser@1".into(), "glacier@7".into(), "glacier@7".into()],
             deck: deck(&[(1, "glacier")]),
             board: "nowhere".into(),
+            ..Import::default()
         };
         let clamped = p.import(&mut ch, &im, DAY).unwrap();
         for f in ["beaten", "main_claimed", "mission_tiers", "stats", "owned", "deck", "board", "coins", "gems"] {
@@ -1216,7 +1314,7 @@ mod tests {
         assert_eq!((p.stats["won"], p.stats["played"]), (50, 50), "50 stages need 50 wins");
         assert_eq!(p.mission_tiers.get("lines"), Some(&4), "all 4 tiers met");
         assert_eq!(p.owned, ["glacier@7"], "real items, once");
-        assert_eq!(p.deck, Profile::new().deck, "glacier isn't owned on shape 1");
+        assert_eq!(p.deck(), Profile::new().deck(), "glacier isn't owned on shape 1");
         assert_eq!(p.board, "arena");
         let c = content();
         // Main quests stop at "deck_skills" (no skill in the deck), so 1 is claimed.
@@ -1241,7 +1339,7 @@ mod tests {
         };
         p.import(&mut ch, &im, DAY).unwrap();
         assert!(p.owned.is_empty(), "neither fits in 44 coins: {:?}", p.owned);
-        assert_eq!((p.deck.clone(), p.board.as_str(), p.coins), (Profile::new().deck, "arena", 0));
+        assert_eq!((p.deck(), p.board.as_str(), p.coins), (Profile::new().deck(), "arena", 0));
         assert!(ch.ledger.is_empty() && ch.items.is_empty());
         assert!(p.imported, "an upload that pays nothing still counts");
     }
