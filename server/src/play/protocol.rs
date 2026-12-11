@@ -21,6 +21,8 @@
 //!   error         {code, message}: message is for the player; the server closes after some codes
 //!
 //! One match per connection: after match_end the server closes it. Connect again to play again.
+//! The server pings every 5 s and closes a connection it hears nothing from for 15 s. A newer
+//! connection of the same account takes over: the older one gets error `replaced` and closes.
 
 use serde::{Deserialize, Serialize};
 

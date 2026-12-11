@@ -3,7 +3,13 @@
 //! A player connects with their session (`Authorization: Bearer <token>`, like the HTTP
 //! API) and sends join_queue with their deck. With ENABLE_BOT_MATCHMAKING on, a server
 //! bot takes the other seat after BOT_DELAY_MS; otherwise the next player to join does.
-//! One connection per account, one match per connection. See protocol.rs for messages.
+//! One match per connection. See protocol.rs for messages.
+//!
+//! One connection per account: a newer one takes over and the older one is closed (a loss
+//! if it was in a match). The server pings every PING_EVERY; a connection it hears nothing
+//! from for SILENT_LIMIT is closed. A phone that loses its network often leaves the
+//! connection half-open: nothing arrives and nothing fails, and without the ping the
+//! player would be locked out and the opponent would watch a frozen board.
 //!
 //! Settings, from the environment:
 //!   ENABLE_BOT_MATCHMAKING  true   play against a server bot (false: wait for a second player)
@@ -18,8 +24,11 @@ pub mod protocol;
 pub mod room;
 
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -34,7 +43,10 @@ use axum::{
     Router,
 };
 use sqlx::PgPool;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use uuid::Uuid;
 
 use crate::sim::Deck;
@@ -49,6 +61,12 @@ pub type Recorder = Box<
 
 /// Messages a slow connection may have waiting before it counts as gone.
 const QUEUE: usize = 256;
+/// How often the server pings each connection (the game answers by itself).
+const PING_EVERY: Duration = Duration::from_secs(5);
+/// Nothing heard for this long (no message, no pong): the connection is gone.
+const SILENT_LIMIT: Duration = Duration::from_secs(15);
+/// A write that takes longer than this means the phone stopped reading.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -120,12 +138,31 @@ impl Seat {
 pub struct Lobby {
     pub cfg: Config,
     waiting: Mutex<Option<Seat>>,
-    connected: Mutex<HashSet<Uuid>>,
+    /// Each connected account's newest connection: its number and how to tell it to end.
+    connected: Mutex<HashMap<Uuid, (u64, oneshot::Sender<()>)>>,
+    next_connection: AtomicU64,
 }
 
 impl Lobby {
     pub fn new(cfg: Config) -> Arc<Lobby> {
-        Arc::new(Lobby { cfg, waiting: Mutex::new(None), connected: Mutex::new(HashSet::new()) })
+        Arc::new(Lobby {
+            cfg,
+            waiting: Mutex::new(None),
+            connected: Mutex::new(HashMap::new()),
+            next_connection: AtomicU64::new(0),
+        })
+    }
+
+    /// Marks the account connected. Its older connection, if any (another device, or one
+    /// whose network died unnoticed), is told to end: the newest connection wins. The
+    /// receiver fires when a newer one takes over.
+    fn connect(self: &Arc<Self>, player: Uuid) -> (Connected, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        let n = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, older)) = self.connected.lock().unwrap().insert(player, (n, tx)) {
+            let _ = older.send(());
+        }
+        (Connected(self.clone(), player, n), rx)
     }
 
     /// Puts a player in the queue: a bot joins after a moment, or the next player does.
@@ -151,12 +188,16 @@ impl Lobby {
     }
 }
 
-/// Removes the account from the connected set when its connection ends.
-struct Connected(Arc<Lobby>, Uuid);
+/// Removes the account from the connected set when its connection ends, unless a newer
+/// connection took its place.
+struct Connected(Arc<Lobby>, Uuid, u64);
 
 impl Drop for Connected {
     fn drop(&mut self) {
-        self.0.connected.lock().unwrap().remove(&self.1);
+        let mut connected = self.0.connected.lock().unwrap();
+        if connected.get(&self.1).is_some_and(|(n, _)| *n == self.2) {
+            connected.remove(&self.1);
+        }
     }
 }
 
@@ -185,29 +226,36 @@ fn error(code: &str, message: &str) -> ServerMsg {
     ServerMsg::Error { code: code.into(), message: message.into() }
 }
 
+/// Writes one frame; false when the connection failed or the phone stopped reading.
+async fn write(socket: &mut WebSocket, m: Message) -> bool {
+    matches!(tokio::time::timeout(WRITE_LIMIT, socket.send(m)).await, Ok(Ok(())))
+}
+
 async fn send(socket: &mut WebSocket, m: &ServerMsg) -> bool {
     let text = serde_json::to_string(m).expect("messages serialize");
-    socket.send(Message::Text(text.into())).await.is_ok()
+    write(socket, Message::Text(text.into())).await
 }
 
 /// One player's connection: reads their messages into the room, writes the room's to them.
 async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uuid, login: String) {
-    if !lobby.connected.lock().unwrap().insert(id) {
-        send(&mut socket, &error("already_playing", "You are already in a match on another device")).await;
-        close(socket).await;
-        return;
-    }
-    let _connected = Connected(lobby.clone(), id);
+    let (_connected, mut taken_over) = lobby.connect(id);
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(QUEUE);
     let mut to_room: Option<mpsc::Sender<ClientMsg>> = None;
+    let mut heard = Instant::now();
+    let mut silent = false;
+    let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         tokio::select! {
             incoming = socket.recv() => {
                 let text = match incoming {
                     Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => continue, // pings are answered by axum; binary isn't used
+                    Some(Ok(_)) => { // pongs; pings are answered by axum; binary isn't used
+                        heard = Instant::now();
+                        continue;
+                    }
                 };
+                heard = Instant::now();
                 let msg = match serde_json::from_str::<ClientMsg>(&text) {
                     Ok(m) => m,
                     Err(_) => {
@@ -246,9 +294,28 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                     break;
                 }
             }
+            _ = ping.tick() => {
+                if !write(&mut socket, Message::Ping(Default::default())).await {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(heard + SILENT_LIMIT) => {
+                tracing::info!("connection went silent; closing it");
+                silent = true;
+                break;
+            }
+            _ = &mut taken_over => {
+                send(&mut socket, &error("replaced", "You started playing on another device")).await;
+                break;
+            }
         }
     }
-    close(socket).await;
+    drop(to_room); // the room hears now that the player is gone, not after the close
+    if silent {
+        write(&mut socket, Message::Close(None)).await; // nobody there to close first
+    } else {
+        close(socket).await;
+    }
 }
 
 /// Ends the connection after our last message: the client closes first (the game does on
@@ -265,6 +332,29 @@ async fn close(mut socket: WebSocket) {
     })
     .await;
     if client_closed.is_err() {
-        let _ = socket.send(Message::Close(None)).await;
+        write(&mut socket, Message::Close(None)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_connection_wins() {
+        let lobby = Lobby::new(Config::default());
+        let id = Uuid::new_v4();
+        let (first, mut first_told) = lobby.connect(id);
+        assert!(first_told.try_recv().is_err(), "alone: nobody takes over");
+        let (second, mut second_told) = lobby.connect(id);
+        assert!(first_told.try_recv().is_ok(), "the older connection is told to end");
+        drop(first); // its end must not drop the newer connection's place
+        assert!(lobby.connected.lock().unwrap().contains_key(&id));
+        assert!(second_told.try_recv().is_err());
+        let (other, _) = lobby.connect(Uuid::new_v4());
+        assert!(second_told.try_recv().is_err(), "another account doesn't take over");
+        drop(second);
+        drop(other);
+        assert!(lobby.connected.lock().unwrap().is_empty());
     }
 }
