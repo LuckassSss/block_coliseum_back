@@ -32,6 +32,9 @@ services:
     image: block_coliseum_server
     restart: unless-stopped
     logging: *logging
+    # On stop (a deploy) the server drains: no new matches, running ones play on for up to
+    # DRAIN_SECS, then it exits. Docker kills it after this long: keep it above DRAIN_SECS.
+    stop_grace_period: 75s
     depends_on:
       postgres:
         condition: service_healthy
@@ -49,6 +52,7 @@ services:
       MATCH_MAX_SECS: ${MATCH_MAX_SECS:-600}                  # then the higher score wins
       MATCH_SPEED: ${MATCH_SPEED:-1}                          # debug only: boards run faster (keep 1 on the server)
       RECONNECT_SECS: ${RECONNECT_SECS:-20}                   # seconds a dropped player has to come back (0: off)
+      DRAIN_SECS: ${DRAIN_SECS:-60}                           # on stop: how long running matches may play on
       # Sign-in limits per client address (server/src/api.rs); 0 = no limit.
       LOGIN_PER_MIN: ${LOGIN_PER_MIN:-10}
       REGISTER_PER_HOUR: ${REGISTER_PER_HOUR:-5}

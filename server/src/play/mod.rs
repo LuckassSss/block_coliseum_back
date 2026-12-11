@@ -25,16 +25,25 @@
 //!   MATCH_SPEED             1      debug only: boards run this many times faster
 //!   RECONNECT_SECS          20     real seconds a dropped player (protocol 3) has to come back;
 //!                                  0: a drop is a loss at once
+//!   DRAIN_SECS              60     on shutdown, how long running matches may play on (keep
+//!                                  docker-compose's stop_grace_period above it)
+//!
+//! Shutdown (SIGTERM, a deploy) drains first: join_queue gets error `server_restarting`,
+//! running matches play on for up to DRAIN_SECS, then those still playing end with that
+//! error and no result. A resume still works while draining.
+//!
+//! Every minute the server logs a `stats` line (stats.rs), unless nothing happened.
 
 pub mod protocol;
 pub mod referee;
 pub mod room;
 pub mod shadow;
+pub mod stats;
 
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -85,6 +94,10 @@ const MESSAGES_PER_SEC: f64 = 20.0;
 const MESSAGE_BURST: f64 = 40.0;
 /// Protocol 3: `alive` after this long with nothing else sent.
 const ALIVE_EVERY: Duration = Duration::from_secs(2);
+/// After the drain, how long connections get to send their last messages.
+const FLUSH_LIMIT: Duration = Duration::from_secs(5);
+/// What the game shows when the server is about to restart.
+const RESTARTING: &str = "The server is updating. Try again in a minute";
 
 /// A token bucket for one connection's messages.
 struct Bucket {
@@ -138,6 +151,8 @@ pub struct Config {
     pub max_secs: f64,
     pub speed: f64,
     pub reconnect_secs: f64,
+    /// On shutdown: how long running matches may play on.
+    pub drain_secs: f64,
 }
 
 impl Default for Config {
@@ -151,6 +166,7 @@ impl Default for Config {
             max_secs: 600.0,
             speed: 1.0,
             reconnect_secs: 20.0,
+            drain_secs: 60.0,
         }
     }
 }
@@ -175,6 +191,7 @@ impl Config {
             max_secs: var::<f64>("MATCH_MAX_SECS").unwrap_or(d.max_secs).clamp(10.0, 3600.0),
             speed: var::<f64>("MATCH_SPEED").unwrap_or(d.speed).clamp(0.25, 16.0),
             reconnect_secs: var::<f64>("RECONNECT_SECS").unwrap_or(d.reconnect_secs).clamp(0.0, 120.0),
+            drain_secs: var::<f64>("DRAIN_SECS").unwrap_or(d.drain_secs).clamp(0.0, 600.0),
         }
     }
 }
@@ -203,11 +220,14 @@ impl Seat {
 
 pub struct Lobby {
     pub cfg: Config,
-    waiting: Mutex<Option<Seat>>,
+    /// The PvP seat waiting for an opponent, and since when.
+    waiting: Mutex<Option<(Instant, Seat)>>,
     /// Each connected account's newest connection: its number and how to tell it to end.
     connected: Mutex<HashMap<Uuid, (u64, oneshot::Sender<()>)>>,
     next_connection: AtomicU64,
     rooms: room::Rooms,
+    /// Shutting down: no new matches.
+    draining: AtomicBool,
 }
 
 impl Lobby {
@@ -218,7 +238,16 @@ impl Lobby {
             connected: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
             rooms: room::Rooms::default(),
+            draining: AtomicBool::new(false),
         })
+    }
+
+    fn stats(&self) -> &stats::Stats {
+        &self.rooms.stats
+    }
+
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
     }
 
     /// Marks the account connected. Its older connection, if any (another device, or one
@@ -227,6 +256,7 @@ impl Lobby {
     fn connect(self: &Arc<Self>, player: Uuid) -> (Connected, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         let n = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        self.stats().connections.fetch_add(1, Ordering::Relaxed);
         if let Some((_, older)) = self.connected.lock().unwrap().insert(player, (n, tx)) {
             let _ = older.send(());
         }
@@ -235,38 +265,90 @@ impl Lobby {
 
     /// Puts a player in the queue: a bot joins after a moment, or the next player does.
     pub fn join(self: &Arc<Self>, seat: Seat) {
+        let joined = Instant::now();
         seat.send(ServerMsg::Queued { bots: self.cfg.bots });
         if self.cfg.bots {
-            let cfg = self.cfg.clone();
-            let rooms = self.rooms.clone();
+            let lobby = self.clone();
+            lobby.stats().waiting_for_bot.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
-                tokio::time::sleep(cfg.bot_delay).await;
-                if !seat.out.is_closed() {
-                    room::start(cfg, rooms, seat, None);
+                tokio::time::sleep(lobby.cfg.bot_delay).await;
+                lobby.stats().waiting_for_bot.fetch_sub(1, Ordering::Relaxed);
+                if lobby.draining() {
+                    seat.send(error("server_restarting", RESTARTING));
+                } else if !seat.out.is_closed() {
+                    lobby.stats().waited(joined.elapsed());
+                    room::start(lobby.cfg.clone(), lobby.rooms.clone(), seat, None);
                 }
             });
             return;
         }
         let mut waiting = self.waiting.lock().unwrap();
         match waiting.take() {
-            Some(first) if !first.out.is_closed() => {
+            Some((since, first)) if !first.out.is_closed() => {
+                self.stats().waited(since.elapsed());
+                self.stats().waited(Duration::ZERO);
                 room::start(self.cfg.clone(), self.rooms.clone(), first, Some(seat));
             }
-            _ => *waiting = Some(seat),
+            _ => *waiting = Some((joined, seat)),
+        }
+    }
+
+    /// Shutting down: refuses new matches, lets running ones play on for up to
+    /// `drain_secs`, then stops the rest. Returns once their players had a moment to get
+    /// the last messages, with the counts it logged last. Resumes still work meanwhile.
+    pub async fn drain(&self) -> stats::Snapshot {
+        self.draining.store(true, Ordering::Relaxed);
+        if let Some((_, seat)) = self.waiting.lock().unwrap().take() {
+            seat.send(error("server_restarting", RESTARTING));
+        }
+        let playing = self.stats().playing();
+        tracing::info!(playing, secs = self.cfg.drain_secs, "draining: no new matches; waiting for running ones");
+        let until = Instant::now() + Duration::from_secs_f64(self.cfg.drain_secs);
+        let every = Duration::from_millis(250);
+        while self.stats().playing() > 0 && Instant::now() < until {
+            tokio::time::sleep(every).await;
+        }
+        let left = self.stats().playing();
+        if left > 0 {
+            tracing::warn!(rooms = left, "drain ran out of time; stopping the matches still playing");
+        }
+        self.rooms.stop_all();
+        let until = Instant::now() + FLUSH_LIMIT;
+        while (self.stats().connections.load(Ordering::Relaxed) > 0 || self.stats().playing() > 0) && Instant::now() < until {
+            tokio::time::sleep(every).await;
+        }
+        let last = self.stats().take(false); // the last minute's counts, before they're lost
+        last.log();
+        tracing::info!(connections = self.stats().connections.load(Ordering::Relaxed), "drained");
+        last
+    }
+
+    /// Logs the `stats` line every minute, unless nothing happened.
+    pub async fn report_stats(self: Arc<Self>) {
+        let mut every = tokio::time::interval_at(Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+        loop {
+            every.tick().await;
+            let pvp_waiting = self.waiting.lock().unwrap().as_ref().is_some_and(|(_, s)| !s.out.is_closed());
+            let s = self.stats().take(pvp_waiting);
+            if !s.idle() {
+                s.log();
+            }
         }
     }
 
     /// Hands a new connection to a running room's seat (`resume`); false when the room is
     /// gone or the token isn't one of its seats'.
     async fn rejoin(&self, room_id: &str, token: String, got: u64, out: mpsc::Sender<Out>, inbox: Inbox) -> bool {
-        let Some(room) = self.rooms.lock().unwrap().get(room_id).cloned() else {
-            return false;
+        let ok = match self.rooms.get(room_id) {
+            Some(room) => {
+                let (reply, answer) = oneshot::channel();
+                room.send(room::Control::Rejoin { token, got, out, inbox, reply }).await.is_ok()
+                    && matches!(tokio::time::timeout(Duration::from_secs(5), answer).await, Ok(Ok(true)))
+            }
+            None => false,
         };
-        let (reply, answer) = oneshot::channel();
-        if room.send(room::Control::Rejoin { token, got, out, inbox, reply }).await.is_err() {
-            return false;
-        }
-        matches!(tokio::time::timeout(Duration::from_secs(5), answer).await, Ok(Ok(true)))
+        if ok { &self.stats().resumed } else { &self.stats().resume_failed }.fetch_add(1, Ordering::Relaxed);
+        ok
     }
 }
 
@@ -276,6 +358,7 @@ struct Connected(Arc<Lobby>, Uuid, u64);
 
 impl Drop for Connected {
     fn drop(&mut self) {
+        self.0.stats().connections.fetch_sub(1, Ordering::Relaxed);
         let mut connected = self.0.connected.lock().unwrap();
         if connected.get(&self.1).is_some_and(|(n, _)| *n == self.2) {
             connected.remove(&self.1);
@@ -348,6 +431,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                     Take::Ok => {}
                     Take::Drop => continue,
                     Take::Flood => {
+                        lobby.stats().flood.fetch_add(1, Ordering::Relaxed);
                         send(&mut socket, &error("flood", "The game sent too many messages")).await;
                         break;
                     }
@@ -363,6 +447,10 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                     (ClientMsg::JoinQueue { protocol_version, deck }, None) => {
                         if !(OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol_version) {
                             send(&mut socket, &error("old_version", "Please update the game to play online")).await;
+                            break;
+                        }
+                        if lobby.draining() {
+                            send(&mut socket, &error("server_restarting", RESTARTING)).await;
                             break;
                         }
                         let checked = match Deck::check(&deck.skins) {
@@ -426,9 +514,11 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
             _ = tokio::time::sleep_until(heard + SILENT_LIMIT) => {
                 tracing::info!("connection went silent; closing it");
                 silent = true;
+                lobby.stats().silent.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             _ = &mut taken_over => {
+                lobby.stats().replaced.fetch_add(1, Ordering::Relaxed);
                 send(&mut socket, &error("replaced", "You started playing on another device")).await;
                 break;
             }

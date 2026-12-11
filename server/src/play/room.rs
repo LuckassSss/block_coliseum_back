@@ -30,6 +30,7 @@ use super::{
     protocol::{BoardEvent, BoardState, ClientMsg, EndReason, PlayerInfo, Rules, ServerMsg},
     referee::{Referee, Verdict},
     shadow::Shadow,
+    stats::{Playing, Stats},
     Config, Inbox, Out, Recorder, Seat,
 };
 use crate::sim::{
@@ -52,14 +53,34 @@ const END_LINGER: Duration = Duration::from_secs(60);
 #[cfg(test)]
 pub static SHADOWS: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
-/// Running rooms by id: how to reach each one for a `resume`.
-pub type Rooms = Arc<Mutex<HashMap<String, mpsc::Sender<Control>>>>;
+/// Running rooms by id (how to reach each one for a `resume`), and the server's stats.
+#[derive(Clone, Default)]
+pub struct Rooms {
+    map: Arc<Mutex<HashMap<String, mpsc::Sender<Control>>>>,
+    pub stats: Arc<Stats>,
+}
+
+impl Rooms {
+    pub fn get(&self, id: &str) -> Option<mpsc::Sender<Control>> {
+        self.map.lock().unwrap().get(id).cloned()
+    }
+
+    /// Tells every room to stop: the server is restarting. Rooms still playing end
+    /// without a result; finished ones stop waiting for late resumes.
+    pub fn stop_all(&self) {
+        for room in self.map.lock().unwrap().values() {
+            let _ = room.try_send(Control::Stop);
+        }
+    }
+}
 
 /// A message to a running room from outside it.
 pub enum Control {
     /// A new connection with this seat's resume token takes the seat back. `reply` says
     /// whether it did.
     Rejoin { token: String, got: u64, out: mpsc::Sender<Out>, inbox: Inbox, reply: oneshot::Sender<bool> },
+    /// The server is restarting: end the match now, with no result for anyone.
+    Stop,
 }
 
 /// The server's player: a board and the bot that plays it.
@@ -193,7 +214,8 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
     let seed = rand::random::<u64>() >> 1; // under 2^63, so the game's signed ints hold it as is
     let (tx, mut rx) = mpsc::channel(256);
     let (control_tx, mut control) = mpsc::channel::<Control>(8);
-    rooms.lock().unwrap().insert(room_id.clone(), control_tx);
+    rooms.map.lock().unwrap().insert(room_id.clone(), control_tx);
+    let playing = Playing::new(rooms.stats.clone(), b.is_none());
 
     let mut sides = Vec::new();
     for (i, seat) in [Some(a), b].into_iter().enumerate() {
@@ -264,7 +286,8 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // A loss for side `i`, from side 0's view.
     let lost = |i: usize| if i == 0 { Outcome::Loss } else { Outcome::Win };
-    let (result, reason) = 'play: loop {
+    // None: stopped by a restart.
+    let ended = 'play: loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let now = Instant::now();
@@ -275,13 +298,16 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                 for i in 0..2 {
                     if sides[i].away.is_some_and(|until| now >= until) {
                         tracing::info!(room = %room_id, side = i, "player didn't come back");
-                        break 'play (lost(i), EndReason::Disconnect);
+                        break 'play Some((lost(i), EndReason::Disconnect));
                     }
                     step_bot(&mut sides, i, dt);
                     expire(&room_id, &mut sides[i], i);
                 }
             }
-            Some(Control::Rejoin { token, got, out, inbox, reply }) = control.recv() => {
+            Some(c) = control.recv() => {
+                let Control::Rejoin { token, got, out, inbox, reply } = c else {
+                    break None; // Control::Stop
+                };
                 let Some(i) = (0..2).find(|&i| sides[i].token.as_deref() == Some(token.as_str())) else {
                     let _ = reply.send(false);
                     continue;
@@ -302,17 +328,17 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
             }
             msg = rx.recv() => {
                 let Some((i, connection, msg)) = msg else {
-                    break (Outcome::Draw, EndReason::Disconnect); // can't happen: the room holds a sender
+                    break Some((Outcome::Draw, EndReason::Disconnect)); // can't happen: the room holds a sender
                 };
                 if connection != sides[i].connection {
                     continue; // an older connection of a player who came back
                 }
                 match msg {
-                    Some((_, ClientMsg::Leave)) => break (lost(i), EndReason::Disconnect),
+                    Some((_, ClientMsg::Leave)) => break Some((lost(i), EndReason::Disconnect)),
                     None => {
                         let now = Instant::now();
                         if !sides[i].resumable() || cfg.reconnect_secs <= 0.0 || now < play_at {
-                            break (lost(i), EndReason::Disconnect);
+                            break Some((lost(i), EndReason::Disconnect));
                         }
                         sides[i].away = Some(now + Duration::from_secs_f64(cfg.reconnect_secs));
                         sides[1 - i].send(ServerMsg::OpponentAway { secs: cfg.reconnect_secs });
@@ -335,8 +361,23 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
         }
         let time_up = game_time >= cfg.max_secs;
         if let Some(r) = outcome(sides[0].over, sides[0].score, sides[1].over, sides[1].score, time_up) {
-            break (r, if time_up && !(sides[0].over && sides[1].over) { EndReason::Timeout } else { EndReason::Score });
+            break Some((r, if time_up && !(sides[0].over && sides[1].over) { EndReason::Timeout } else { EndReason::Score }));
         }
+    };
+    let refused: Vec<u32> = sides.iter().map(|s| s.referee.as_ref().map_or(0, |r| r.refused.values().sum())).collect();
+    let shadow: Vec<String> = sides.iter().map(|s| s.shadow.as_ref().map_or("-".into(), Shadow::summary)).collect();
+    rooms.stats.ended(ended.map(|(_, reason)| reason), refused.iter().sum(), &shadow);
+
+    let Some((result, reason)) = ended else {
+        // Nothing is saved: the match didn't finish. Not numbered, like the connection's errors.
+        for side in &sides {
+            if let Driver::Human(out) = &side.driver {
+                let _ = out.try_send((0, super::error("server_restarting", super::RESTARTING)));
+            }
+        }
+        tracing::info!(room = %room_id, secs = game_time.round(), ?refused, ?shadow, "match stopped: the server is restarting");
+        rooms.map.lock().unwrap().remove(&room_id);
+        return;
     };
 
     // Each player's result is saved first (a player who left too: leaving is a loss), so
@@ -350,16 +391,17 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
         let opponent_score = sides[1 - i].score;
         sides[i].send(ServerMsg::MatchEnd { result: r, reason, your_score, opponent_score, trophies });
     }
-    let refused: Vec<u32> = sides.iter().map(|s| s.referee.as_ref().map_or(0, |r| r.refused.values().sum())).collect();
-    let shadow: Vec<String> = sides.iter().map(|s| s.shadow.as_ref().map_or("-".into(), Shadow::summary)).collect();
     tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), ?refused, ?shadow, "match ended");
     #[cfg(test)]
     SHADOWS.lock().unwrap().push((room_id.clone(), shadow));
+    drop(playing); // a restart waits for playing rooms, not for late resumes
+
 
     // A player whose connection dropped near the end can still come back for match_end.
     if sides.iter().any(Side::resumable) {
         let mut inboxes = Vec::new(); // kept open: a closed inbox would end their connection early
         let until = Instant::now() + END_LINGER;
+        // Control::Stop ends the wait too.
         while let Ok(Some(Control::Rejoin { token, got, out, inbox, reply })) =
             tokio::time::timeout_at(until, control.recv()).await
         {
@@ -375,7 +417,7 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
             }
         }
     }
-    rooms.lock().unwrap().remove(&room_id);
+    rooms.map.lock().unwrap().remove(&room_id);
 }
 
 /// One tick of the bot's board, if side `i` is a bot: its effects go to the other side.
@@ -1129,5 +1171,65 @@ mod tests {
         let (_, end) = raw_end(&mut rx_b).await;
         assert!(t0.elapsed() < Duration::from_secs(1), "no grace for protocol 2");
         assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Win, reason: EndReason::Disconnect, .. }));
+    }
+
+    fn restarting(m: Option<ServerMsg>) -> bool {
+        matches!(m, Some(ServerMsg::Error { code, .. }) if code == "server_restarting")
+    }
+
+    /// A restart (drain) refuses new matches but waits for the running one to finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_lets_running_matches_finish() {
+        let lobby = Lobby::new(fast());
+        let (s, to_room, mut rx) = seat("ann");
+        lobby.join(s);
+        assert!(matches!(rx.recv().await, Some(ServerMsg::Queued { .. })));
+        assert!(matches!(rx.recv().await, Some(ServerMsg::MatchStart { .. })));
+        let drain = tokio::spawn({
+            let lobby = lobby.clone();
+            async move { lobby.drain().await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (late, _late_in, mut late_rx) = seat("bob");
+        lobby.join(late);
+        assert!(matches!(late_rx.recv().await, Some(ServerMsg::Queued { .. })));
+        assert!(restarting(late_rx.recv().await), "no new match while draining");
+        assert!(!drain.is_finished(), "still waiting for ann's match");
+        to_room.send(ClientMsg::ToppedOut { score: 0 }).await.unwrap();
+        let (end, _, _) = until_end(&mut rx).await;
+        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Loss, .. }));
+        let t0 = Instant::now();
+        let s = drain.await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "done once the match ended");
+        assert_eq!((s.started, s.ended, s.queued, s.bot_rooms), (1, [1, 0, 0, 0], 0, 0));
+    }
+
+    /// A match still playing when the drain runs out ends with server_restarting and no
+    /// result: nothing is saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_stops_matches_that_play_on() {
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lobby = Lobby::new(Config { drain_secs: 5.0, speed: 1.0, ..fast() });
+        let (mut s, _to_room, mut rx) = raw_seat("ann", 3);
+        let record = saved.clone();
+        s.record = Some(Box::new(move |r| {
+            record.lock().unwrap().push(r);
+            Box::pin(async { None })
+        }));
+        lobby.join(s);
+        while !matches!(rx.recv().await, Some((_, ServerMsg::MatchStart { .. }))) {}
+        let t0 = Instant::now();
+        let s = lobby.drain().await;
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(11), "{took:?}");
+        let mut last = None;
+        while let Ok((_, m)) = rx.try_recv() {
+            assert!(!matches!(m, ServerMsg::MatchEnd { .. }), "no result");
+            last = Some(m);
+        }
+        assert!(restarting(last), "the game hears why");
+        assert!(saved.lock().unwrap().is_empty(), "nothing saved");
+        assert_eq!((s.ended, s.bot_rooms), ([0, 0, 0, 1], 0));
+        assert!(lobby.rooms.get("anything").is_none() && lobby.rooms.map.lock().unwrap().is_empty());
     }
 }

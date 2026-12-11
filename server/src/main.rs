@@ -47,17 +47,27 @@ async fn main() {
     let cfg = play::Config::from_env();
     tracing::info!(?cfg, "match settings");
     let lobby = play::Lobby::new(cfg);
+    tokio::spawn(lobby.clone().report_stats());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port()));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("can't open the port");
     tracing::info!("listening on {addr}");
+    // On SIGTERM the server keeps answering (sign-in, progress, resumes) while matches
+    // drain; only then does it stop taking requests.
+    let draining = lobby.clone();
+    let shutdown = async move {
+        shutdown_signal().await;
+        draining.drain().await;
+    };
     axum::serve(listener, api::router(db, lobby).into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await
         .expect("server failed");
+    tracing::info!("stopped");
 }
 
-/// Docker stops the container with SIGTERM; Ctrl+C when run by hand.
+/// Docker stops the container with SIGTERM (it waits stop_grace_period, then kills it);
+/// Ctrl+C when run by hand.
 async fn shutdown_signal() {
     let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
     #[cfg(unix)]
