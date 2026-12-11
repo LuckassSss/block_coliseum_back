@@ -48,6 +48,9 @@ services:
       MATCH_START_IN: ${MATCH_START_IN:-3}                    # VS screen: seconds from match_start to play
       MATCH_MAX_SECS: ${MATCH_MAX_SECS:-600}                  # then the higher score wins
       MATCH_SPEED: ${MATCH_SPEED:-1}                          # debug only: boards run faster (keep 1 on the server)
+      # Sign-in limits per client address (server/src/api.rs); 0 = no limit.
+      LOGIN_PER_MIN: ${LOGIN_PER_MIN:-10}
+      REGISTER_PER_HOUR: ${REGISTER_PER_HOUR:-5}
     # Only on 127.0.0.1: the internet reaches the server through Caddy (HTTPS) only.
     # BIND_ADDR=0.0.0.0 in .env opens it to your Wi-Fi, for a phone testing against your computer.
     ports:

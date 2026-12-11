@@ -11,12 +11,25 @@
 //!
 //! Session: {token, login, expires_at (unix seconds)}. The token is sent back as
 //! `Authorization: Bearer <token>`; the database keeps only its SHA-256 hash.
+//!
+//! Sign-in and register are limited per client address: LOGIN_PER_MIN (default 10) and
+//! REGISTER_PER_HOUR (default 5) from the environment, 0 for no limit. Over it: 429
+//! too_many_attempts. The address is the one Caddy reports in X-Forwarded-For; requests
+//! that don't come through a proxy, from this machine or its local network (tests, a phone
+//! on the Wi-Fi), have no limit. At most HASHING_AT_ONCE passwords are hashed at a time, so
+//! a flood of sign-ins can't take the CPU from running matches.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use axum::{
-    extract::{rejection::JsonRejection, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{rejection::JsonRejection, ConnectInfo, FromRequestParts, State},
+    http::{header, request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -25,6 +38,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::{sync::Semaphore, time::Instant};
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -32,6 +46,8 @@ pub const MIN_PASSWORD: usize = 8; // characters
 pub const MAX_PASSWORD: usize = 72; // bytes: bcrypt ignores anything after the 72nd byte
 const BCRYPT_COST: u32 = 12; // ~0.25 s per hash: slow for password guessing, fine for sign-in
 const SESSION_DAYS: i32 = 30; // after that the player signs in again
+/// How long a sign-in waits for its turn to hash before the server says it's busy.
+const HASHING_WAIT: Duration = Duration::from_secs(10);
 
 pub fn router(db: PgPool, lobby: std::sync::Arc<crate::play::Lobby>) -> Router {
     Router::new()
@@ -68,8 +84,16 @@ async fn health(State(db): State<PgPool>) -> Result<&'static str, ApiError> {
 
 async fn register(
     State(db): State<PgPool>,
+    addr: ClientAddr,
     body: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
+    if !limits().register.allow(addr) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "Too many new accounts from this network. Try again later",
+        ));
+    }
     let c = credentials(body)?;
     let hash = blocking(move || bcrypt::hash(c.password, BCRYPT_COST)).await??;
     let id = Uuid::new_v4();
@@ -91,8 +115,16 @@ async fn register(
 
 async fn login(
     State(db): State<PgPool>,
+    addr: ClientAddr,
     body: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<Json<Session>, ApiError> {
+    if !limits().login.allow(addr) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "Too many sign-in attempts. Wait a minute and try again",
+        ));
+    }
     let c = credentials(body)?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id, password_hash FROM players WHERE login = $1")
@@ -223,9 +255,107 @@ fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-/// bcrypt takes a quarter of a second of CPU: keep it off the threads that serve requests.
+/// bcrypt takes a quarter of a second of CPU: keep it off the threads that serve requests,
+/// and run only a few at once (half the CPUs), so matches keep theirs.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    static HASHING_AT_ONCE: OnceLock<Semaphore> = OnceLock::new();
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let turn = HASHING_AT_ONCE.get_or_init(|| Semaphore::new((cpus / 2).max(1)));
+    let Ok(Ok(_permit)) = tokio::time::timeout(HASHING_WAIT, turn.acquire()).await else {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "The server is busy. Try again in a minute"));
+    };
     Ok(tokio::task::spawn_blocking(f).await?)
+}
+
+/// Where a request came from, for the sign-in limits. None: not through a proxy, from this
+/// machine or its local network (no limits).
+pub struct ClientAddr(Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+        Ok(ClientAddr(peer.and_then(|p| client_addr(p, &parts.headers))))
+    }
+}
+
+/// The client's address: the peer's own when it comes from the internet; from a local
+/// peer (Caddy, in production), the last X-Forwarded-For entry, the one Caddy wrote.
+fn client_addr(peer: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
+    if !is_local(peer) {
+        return Some(peer);
+    }
+    let forwarded = headers.get_all("x-forwarded-for").iter().last()?.to_str().ok()?;
+    forwarded.rsplit(',').next()?.trim().parse().ok()
+}
+
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_local(IpAddr::V4(v4)),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
+/// A token bucket per client address: `count` attempts, one more back every window / count.
+struct Limiter {
+    count: f64,
+    window: Duration,
+    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl Limiter {
+    /// count 0: no limit.
+    fn new(count: u32, window: Duration) -> Limiter {
+        Limiter { count: count as f64, window, buckets: Mutex::new(HashMap::new()) }
+    }
+
+    fn allow(&self, addr: ClientAddr) -> bool {
+        let Some(ip) = addr.0 else { return true };
+        if self.count == 0.0 {
+            return true;
+        }
+        // One IPv6 home or phone gets a whole /64: count it as one address.
+        let key = match ip {
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1u128 << 64) - 1)).into()),
+            v4 => v4,
+        };
+        let rate = self.count / self.window.as_secs_f64();
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap();
+        if buckets.len() > 10_000 {
+            // Forget addresses whose bucket filled up again.
+            buckets.retain(|_, (left, at)| *left + now.duration_since(*at).as_secs_f64() * rate < self.count);
+        }
+        let (left, at) = buckets.entry(key).or_insert((self.count, now));
+        *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(self.count);
+        *at = now;
+        if *left >= 1.0 {
+            *left -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Limits {
+    login: Limiter,
+    register: Limiter,
+}
+
+fn limits() -> &'static Limits {
+    static LIMITS: OnceLock<Limits> = OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let var = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        Limits {
+            login: Limiter::new(var("LOGIN_PER_MIN", 10), Duration::from_secs(60)),
+            register: Limiter::new(var("REGISTER_PER_HOUR", 5), Duration::from_secs(3600)),
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -271,7 +401,41 @@ impl<E: std::fmt::Display> From<E> for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::check_form;
+    use super::*;
+
+    #[test]
+    fn the_client_address_is_caddys_word_only_from_a_local_peer() {
+        let mut h = HeaderMap::new();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(client_addr(ip("8.8.8.8"), &h), Some(ip("8.8.8.8")), "from the internet: the peer");
+        assert_eq!(client_addr(ip("172.18.0.3"), &h), None, "local, no proxy: no limit");
+        h.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
+        assert_eq!(client_addr(ip("172.18.0.3"), &h), Some(ip("5.6.7.8")), "through Caddy: the entry it added");
+        assert_eq!(client_addr(ip("8.8.8.8"), &h), Some(ip("8.8.8.8")), "nobody else can pick their address");
+        assert_eq!(client_addr(ip("::ffff:127.0.0.1"), &h), Some(ip("5.6.7.8")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_are_limited_per_address() {
+        let l = Limiter::new(10, Duration::from_secs(60));
+        let a = || ClientAddr(Some("1.2.3.4".parse().unwrap()));
+        for _ in 0..10 {
+            assert!(l.allow(a()));
+        }
+        assert!(!l.allow(a()), "the 11th in a minute");
+        assert!(l.allow(ClientAddr(Some("1.2.3.5".parse().unwrap()))), "another address");
+        assert!(l.allow(ClientAddr(None)), "local: no limit");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(l.allow(a()), "one more every 6 s");
+        assert!(!l.allow(a()));
+        // A whole IPv6 /64 is one address.
+        let v6 = |s: &str| ClientAddr(Some(s.parse().unwrap()));
+        for i in 0..10 {
+            assert!(l.allow(v6(&format!("2001:db8::{i}"))));
+        }
+        assert!(!l.allow(v6("2001:db8::ffff")));
+        assert!(Limiter::new(0, Duration::from_secs(60)).allow(a()), "0: no limit");
+    }
 
     #[test]
     fn form_rules() {

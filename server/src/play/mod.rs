@@ -11,6 +11,10 @@
 //! connection half-open: nothing arrives and nothing fails, and without the ping the
 //! player would be locked out and the opponent would watch a frozen board.
 //!
+//! A connection may send MESSAGES_PER_SEC messages a second (times MATCH_SPEED), with
+//! bursts up to MESSAGE_BURST; the game sends a few per piece. Messages over that are
+//! dropped, and a connection that keeps it up is closed with error `flood`.
+//!
 //! Settings, from the environment:
 //!   ENABLE_BOT_MATCHMAKING  true   play against a server bot (false: wait for a second player)
 //!   BOT_STAGE               10     the bot plays like this campaign stage (1..50)
@@ -21,6 +25,7 @@
 //!   MATCH_SPEED             1      debug only: boards run this many times faster
 
 pub mod protocol;
+pub mod referee;
 pub mod room;
 
 use std::{
@@ -67,6 +72,50 @@ const PING_EVERY: Duration = Duration::from_secs(5);
 const SILENT_LIMIT: Duration = Duration::from_secs(15);
 /// A write that takes longer than this means the phone stopped reading.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
+/// Messages a player may send a second, and in one burst (times the match speed).
+const MESSAGES_PER_SEC: f64 = 20.0;
+const MESSAGE_BURST: f64 = 40.0;
+
+/// A token bucket for one connection's messages.
+struct Bucket {
+    tokens: f64,
+    rate: f64,
+    burst: f64,
+    last: Instant,
+    dropped: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Take {
+    Ok,
+    Drop,
+    /// Another full burst over the limit: the connection is closed.
+    Flood,
+}
+
+impl Bucket {
+    fn new(speed: f64) -> Bucket {
+        let burst = MESSAGE_BURST * speed.max(1.0);
+        Bucket { tokens: burst, rate: MESSAGES_PER_SEC * speed.max(1.0), burst, last: Instant::now(), dropped: 0 }
+    }
+
+    /// Takes one message. Dropped messages count too, so sending on and on over the
+    /// limit ends in Flood.
+    fn take(&mut self) -> Take {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
+        self.last = now;
+        self.tokens -= 1.0;
+        if self.tokens >= 0.0 {
+            Take::Ok
+        } else if self.tokens > -self.burst {
+            self.dropped += 1;
+            Take::Drop
+        } else {
+            Take::Flood
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -122,6 +171,8 @@ pub struct Seat {
     pub name: String,
     /// Checked with `Deck::check` before the player joins the queue.
     pub deck_data: DeckData,
+    /// What `Deck::check` made of it: the referee reads the skills and passives.
+    pub deck: Deck,
     pub out: mpsc::Sender<ServerMsg>,
     pub inbox: mpsc::Receiver<ClientMsg>,
     /// None in tests: nothing is saved.
@@ -244,6 +295,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
     let mut heard = Instant::now();
     let mut silent = false;
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    let mut bucket = Bucket::new(lobby.cfg.speed);
     loop {
         tokio::select! {
             incoming = socket.recv() => {
@@ -256,6 +308,14 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                     }
                 };
                 heard = Instant::now();
+                match bucket.take() {
+                    Take::Ok => {}
+                    Take::Drop => continue,
+                    Take::Flood => {
+                        send(&mut socket, &error("flood", "The game sent too many messages")).await;
+                        break;
+                    }
+                }
                 let msg = match serde_json::from_str::<ClientMsg>(&text) {
                     Ok(m) => m,
                     Err(_) => {
@@ -269,15 +329,18 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                             send(&mut socket, &error("old_version", "Please update the game to play online")).await;
                             break;
                         }
-                        if let Err(why) = Deck::check(&deck.skins) {
-                            send(&mut socket, &error("bad_deck", &why)).await;
-                            break;
-                        }
+                        let checked = match Deck::check(&deck.skins) {
+                            Ok(d) => d,
+                            Err(why) => {
+                                send(&mut socket, &error("bad_deck", &why)).await;
+                                break;
+                            }
+                        };
                         let (in_tx, in_rx) = mpsc::channel(QUEUE);
                         to_room = Some(in_tx);
                         let db = db.clone();
                         let record: Recorder = Box::new(move |r| Box::pin(crate::progress::routes::record_online_match(db, id, r)));
-                        lobby.join(Seat { name: login.clone(), deck_data: deck, out: out_tx.clone(), inbox: in_rx, record: Some(record) });
+                        lobby.join(Seat { name: login.clone(), deck_data: deck, deck: checked, out: out_tx.clone(), inbox: in_rx, record: Some(record) });
                     }
                     (ClientMsg::JoinQueue { .. }, Some(_)) => {}
                     (m, Some(tx)) => {
@@ -311,6 +374,9 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
         }
     }
     drop(to_room); // the room hears now that the player is gone, not after the close
+    if bucket.dropped > 0 {
+        tracing::warn!(dropped = bucket.dropped, "messages over the rate limit");
+    }
     if silent {
         write(&mut socket, Message::Close(None)).await; // nobody there to close first
     } else {
@@ -356,5 +422,27 @@ mod tests {
         drop(second);
         drop(other);
         assert!(lobby.connected.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_many_messages_are_dropped_then_closed() {
+        let mut b = Bucket::new(1.0);
+        for _ in 0..40 {
+            assert_eq!(b.take(), Take::Ok, "a burst is fine");
+        }
+        assert_eq!(b.take(), Take::Drop);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(b.take(), Take::Ok, "a second later, room for 20 more");
+        let mut n = 0;
+        while b.take() != Take::Flood {
+            n += 1;
+        }
+        assert!((50..=60).contains(&n), "closed after another burst over the limit, not before: {n}");
+        // A steady game's pace never comes near it.
+        let mut b = Bucket::new(1.0);
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(b.take(), Take::Ok);
+        }
     }
 }

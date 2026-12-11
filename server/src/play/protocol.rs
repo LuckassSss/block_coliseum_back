@@ -23,6 +23,11 @@
 //! One match per connection: after match_end the server closes it. Connect again to play again.
 //! The server pings every 5 s and closes a connection it hears nothing from for 15 s. A newer
 //! connection of the same account takes over: the older one gets error `replaced` and closes.
+//! A connection that sends far more messages than a game does gets error `flood` and closes.
+//!
+//! The room's referee (referee.rs) checks what a player reports: numbers held to what their
+//! locks allow, junk paid for by cleared lines, freeze and rush by the skill that makes them.
+//! Messages it refuses are dropped without a reply (a real game never sends them).
 
 use serde::{Deserialize, Serialize};
 
@@ -152,7 +157,7 @@ const MAX_EFFECT_SECS: f64 = 12.0;
 const MAX_POWER: f64 = 4.0;
 
 impl BoardState {
-    /// Rejects a board no game could send. Scores are trusted for now (DESIGN.md).
+    /// Rejects a board no game could send. Its numbers are checked by the referee.
     pub fn check(&self) -> Result<(), &'static str> {
         if self.grid.len() != W * H || self.grid.iter().any(|&c| c as i32 > GARBAGE) {
             return Err("bad grid");

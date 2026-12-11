@@ -51,7 +51,7 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port()));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("can't open the port");
     tracing::info!("listening on {addr}");
-    axum::serve(listener, api::router(db, lobby))
+    axum::serve(listener, api::router(db, lobby).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server failed");

@@ -1,8 +1,8 @@
 //! A match room: one task per match. It passes each player's board and effects to the
 //! other, plays the bot's board when one side is a bot, and decides the result with
 //! the online win rule (`sim::outcome`). Play begins `start_in` seconds after match_start;
-//! until then only leaving counts. Phase 1 trusts what players report about their
-//! own boards; the server only refuses messages no game could send.
+//! until then only leaving counts. Each player's board runs on their phone; a referee
+//! (referee.rs) holds what they report to what a real game could send.
 
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::{
     protocol::{BoardEvent, BoardState, ClientMsg, EndReason, PlayerInfo, Rules, ServerMsg},
+    referee::{Referee, Verdict},
     Config, Recorder, Seat,
 };
 use crate::sim::{
@@ -22,6 +23,10 @@ use crate::sim::{
 const TICK: Duration = Duration::from_millis(16);
 /// How long match_end waits for a result to be saved.
 const RECORD_WAIT: Duration = Duration::from_secs(5);
+/// How long an effect waits for what pays for it (the rest of its frame's messages).
+const HOLD: Duration = Duration::from_secs(2);
+/// Effects one player may have waiting at once.
+const MOST_HELD: usize = 64;
 
 /// The server's player: a board and the bot that plays it.
 struct Robot {
@@ -43,6 +48,9 @@ struct Side {
     score: i64,
     over: bool,
     redline: i32,
+    /// A player's referee (None for the bot), and their effects waiting to be paid for.
+    referee: Option<Referee>,
+    held: Vec<(tokio::time::Instant, BoardEvent)>,
 }
 
 impl Side {
@@ -84,6 +92,8 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                     score: 0,
                     over: false,
                     redline: 0,
+                    referee: Some(Referee::new(&seat.deck, cfg.gem_passives)),
+                    held: Vec::new(),
                 });
             }
             None => {
@@ -106,6 +116,8 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                     score: 0,
                     over: false,
                     redline: 0,
+                    referee: None,
+                    held: Vec::new(),
                 });
             }
         }
@@ -140,6 +152,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                 game_time += dt;
                 for i in 0..2 {
                     step_bot(&mut sides, i, dt);
+                    expire(&room_id, &mut sides[i], i);
                 }
             }
             msg = rx.recv() => {
@@ -153,7 +166,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                         break (if i == 0 { Outcome::Loss } else { Outcome::Win }, EndReason::Disconnect);
                     }
                     Some(_) if tokio::time::Instant::now() < play_at => {} // too early: dropped
-                    Some(m) => from_player(&mut sides, i, m),
+                    Some(m) => from_player(&room_id, &mut sides, i, m, game_time),
                 }
             }
         }
@@ -178,7 +191,8 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
             trophies,
         });
     }
-    tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), "match ended");
+    let refused: Vec<u32> = sides.iter().map(|s| s.referee.as_ref().map_or(0, |r| r.refused.values().sum())).collect();
+    tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), ?refused, "match ended");
 }
 
 /// One tick of the bot's board, if side `i` is a bot: its effects go to the other side.
@@ -222,10 +236,16 @@ fn step_bot(sides: &mut [Side], i: usize, dt: f64) {
     }
 }
 
-/// An effect for side `to`: a player gets it to apply, the bot's board takes it at once.
+/// An effect for side `to`: a player gets it to apply (or show, for a skill fired), the
+/// bot's board takes it at once.
 fn deliver(to: &mut Side, e: BoardEvent) {
     match &mut to.driver {
-        Driver::Human(_) => to.send(ServerMsg::Incoming(e)),
+        Driver::Human(_) => {
+            if let (BoardEvent::Junk { rows }, Some(r)) = (&e, to.referee.as_mut()) {
+                r.junk_arrived(*rows);
+            }
+            to.send(ServerMsg::Incoming(e));
+        }
         Driver::Bot(robot) => {
             if let Some(effect) = e.effect() {
                 robot.board.apply(effect);
@@ -234,30 +254,79 @@ fn deliver(to: &mut Side, e: BoardEvent) {
     }
 }
 
-/// A message from player `i`.
-fn from_player(sides: &mut [Side], i: usize, m: ClientMsg) {
+/// A message from player `i` at game time `t`, after its referee's say.
+fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64) {
+    if sides[i].over {
+        return; // a board that already topped out keeps its final score
+    }
+    let Some(referee) = sides[i].referee.as_mut() else {
+        return;
+    };
     match m {
-        ClientMsg::PieceLocked(state) => {
-            if state.check().is_err() || sides[i].over {
-                return; // a board that already topped out keeps its final score
+        ClientMsg::PieceLocked(state) => match referee.board(state, t) {
+            Ok((state, held)) => {
+                if let Some(why) = held {
+                    refuse(room, &mut sides[i], i, why);
+                }
+                sides[i].score = state.score;
+                sides[i].redline = state.redline;
+                sides[i].over = state.over;
+                sides[1 - i].send(ServerMsg::OpponentBoard(state));
             }
-            sides[i].score = state.score;
-            sides[i].redline = state.redline;
-            sides[i].over = state.over;
-            sides[1 - i].send(ServerMsg::OpponentBoard(state));
-        }
-        ClientMsg::Event(e) => {
-            if e.check().is_ok() && !sides[i].over {
-                deliver(&mut sides[1 - i], e);
-            }
-        }
+            Err(why) => refuse(room, &mut sides[i], i, why),
+        },
+        ClientMsg::Event(e) => match referee.event(&e, t) {
+            Verdict::Send => deliver(&mut sides[1 - i], e),
+            Verdict::Wait if sides[i].held.len() >= MOST_HELD => refuse(room, &mut sides[i], i, "too many effects waiting"),
+            Verdict::Wait => sides[i].held.push((tokio::time::Instant::now(), e)),
+            Verdict::Refuse(why) => refuse(room, &mut sides[i], i, why),
+        },
         ClientMsg::ToppedOut { score } => {
-            if !sides[i].over {
-                sides[i].score = score.max(0);
-                sides[i].over = true;
+            // The final score is the last board's: the game sends that board just before.
+            let last = referee.score();
+            sides[i].score = last;
+            sides[i].over = true;
+            if score != last {
+                refuse(room, &mut sides[i], i, "topped_out score");
             }
         }
         ClientMsg::JoinQueue { .. } | ClientMsg::Leave => {}
+    }
+    release(room, sides, i, t);
+}
+
+/// Sends on player `i`'s waiting effects that are paid for now, in order.
+fn release(room: &str, sides: &mut [Side], i: usize, t: f64) {
+    let held = std::mem::take(&mut sides[i].held);
+    for (since, e) in held {
+        if sides[i].over {
+            return; // a board that topped out sends nothing more
+        }
+        let referee = sides[i].referee.as_mut().expect("players have a referee");
+        match referee.event(&e, t) {
+            Verdict::Send => deliver(&mut sides[1 - i], e),
+            Verdict::Wait => sides[i].held.push((since, e)),
+            Verdict::Refuse(why) => refuse(room, &mut sides[i], i, why),
+        }
+    }
+}
+
+/// Drops effects that waited too long: nothing paid for them.
+fn expire(room: &str, side: &mut Side, i: usize) {
+    let now = tokio::time::Instant::now();
+    let before = side.held.len();
+    side.held.retain(|(since, _)| now.duration_since(*since) < HOLD);
+    for _ in side.held.len()..before {
+        refuse(room, side, i, "effect not paid for");
+    }
+}
+
+/// Counts a refused (or held back) message; the first of each kind is logged. Never the login.
+fn refuse(room: &str, side: &mut Side, i: usize, why: &'static str) {
+    if let Some(r) = side.referee.as_mut() {
+        if r.note(why) {
+            tracing::warn!(room, side = i, why, "refused a player's message");
+        }
     }
 }
 
@@ -270,11 +339,11 @@ mod tests {
     fn seat(name: &str) -> (Seat, mpsc::Sender<ClientMsg>, mpsc::Receiver<ServerMsg>) {
         let (out_tx, out_rx) = mpsc::channel(4096);
         let (in_tx, in_rx) = mpsc::channel(256);
-        let looks: Vec<String> = vec!["default".into(); 9];
-        assert!(Deck::check(&looks).is_ok());
+        let deck = Deck::bot(); // every skill once
         let seat = Seat {
             name: name.into(),
-            deck_data: DeckData { version: 1, skins: looks },
+            deck_data: DeckData { version: 1, skins: deck.looks.clone() },
+            deck,
             out: out_tx,
             inbox: in_rx,
             record: None,
@@ -323,23 +392,104 @@ mod tests {
         assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Loss, reason: EndReason::Score, your_score: 0, .. }));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_high_score_wins_against_the_bot() {
-        let (s, to_room, mut rx) = seat("ann");
-        start(Config { max_secs: 60.0, ..fast() }, s, None);
+    /// A board with one block more than an empty one, and this score.
+    fn one_lock(score: i64) -> BoardState {
         let mut grid = vec![0u8; 162];
         grid[161] = 10;
-        let state = BoardState { grid, score: 1_000_000, lines: 99, pending_junk: 0, over: false, redline: 0 };
+        BoardState { grid, score, lines: 0, pending_junk: 0, over: false, redline: 0 }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_impossible_score_doesnt_count() {
+        let (s, to_room, mut rx) = seat("ann");
+        start(Config { max_secs: 60.0, ..fast() }, s, None);
+        let state = BoardState { lines: 99, ..one_lock(1_000_000) };
         to_room.send(ClientMsg::PieceLocked(state)).await.unwrap();
         let (end, _, skills) = until_end(&mut rx).await;
         assert!(skills > 0, "the bot's skills were shown");
-        match end {
-            ServerMsg::MatchEnd { result, reason, your_score, .. } => {
-                assert_eq!((result, your_score), (Outcome::Win, 1_000_000));
-                assert!(matches!(reason, EndReason::Score | EndReason::Timeout));
+        let ServerMsg::MatchEnd { your_score, .. } = end else { unreachable!() };
+        assert!(your_score < 1_000, "one lock can't score {your_score}");
+    }
+
+    /// The game's own play, as a phone sends it (main.gd `_online_step`): a stage-50 bot
+    /// on our board. The referee lets all of it through, so the score that counts is the
+    /// board's own.
+    #[tokio::test(start_paused = true)]
+    async fn a_real_game_keeps_its_score() {
+        let cfg = Config { max_secs: 90.0, ..fast() };
+        let (s, to_room, mut rx) = seat("ann");
+        start(cfg.clone(), s, None);
+        let Some(ServerMsg::MatchStart { seed, .. }) = rx.recv().await else { panic!("match_start") };
+        let mut board = Board::new(seed.parse().unwrap());
+        board.passives = false;
+        let mut bot = Bot::for_stage(50, 7);
+        let mut shown = (-1, false, -1, -1);
+        let dt = TICK.as_secs_f64() * cfg.speed;
+        let end = 'play: loop {
+            tokio::time::sleep(TICK).await;
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    ServerMsg::Incoming(e) => {
+                        if let Some(effect) = e.effect() {
+                            board.apply(effect);
+                        }
+                    }
+                    m @ ServerMsg::MatchEnd { .. } => break 'play m,
+                    _ => {}
+                }
             }
-            _ => unreachable!(),
+            board.update(dt);
+            bot.update(&mut board, dt);
+            for e in board.outbox.drain(..) {
+                to_room.send(ClientMsg::Event(BoardEvent::from_effect(e))).await.unwrap();
+            }
+            for (skill, power) in board.fired.drain(..) {
+                to_room.send(ClientMsg::Event(BoardEvent::SkillFired { skill: skill.name().into(), power })).await.unwrap();
+            }
+            let now = (board.piece_id, board.over, board.pending_garbage, board.score);
+            if now != shown {
+                shown = now;
+                let state = BoardState {
+                    grid: board.colors(),
+                    score: board.score,
+                    lines: board.lines,
+                    pending_junk: board.pending_garbage,
+                    over: board.over,
+                    redline: board.passive(Passive::Redline),
+                };
+                to_room.send(ClientMsg::PieceLocked(state)).await.unwrap();
+                if board.over {
+                    to_room.send(ClientMsg::ToppedOut { score: board.score }).await.unwrap();
+                }
+            }
+        };
+        let ServerMsg::MatchEnd { your_score, .. } = end else { unreachable!() };
+        assert!(board.score > 0);
+        assert_eq!(your_score, board.score, "the board's score counted");
+    }
+
+    /// Junk no cleared lines paid for never reaches the opponent.
+    #[tokio::test(start_paused = true)]
+    async fn unpaid_junk_never_arrives() {
+        let lobby = Lobby::new(Config { bots: false, ..fast() });
+        let (a, to_a, mut rx_a) = seat("ann");
+        let (b, to_b, mut rx_b) = seat("bob");
+        lobby.join(a);
+        lobby.join(b);
+        for _ in 0..30 {
+            to_a.send(ClientMsg::Event(BoardEvent::Junk { rows: 18 })).await.unwrap();
         }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        to_a.send(ClientMsg::ToppedOut { score: 0 }).await.unwrap();
+        to_b.send(ClientMsg::ToppedOut { score: 0 }).await.unwrap();
+        loop {
+            match rx_b.recv().await.expect("match_end") {
+                ServerMsg::MatchEnd { .. } => break,
+                ServerMsg::Incoming(e) => panic!("bob got {e:?}"),
+                _ => {}
+            }
+        }
+        let _ = until_end(&mut rx_a).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -392,11 +542,16 @@ mod tests {
             seeds.push(seed);
         }
         assert_eq!(seeds[0], seeds[1], "both get the same pieces");
+        // The game sends an effect before the skill that made it (one frame's messages).
         to_a.send(ClientMsg::Event(BoardEvent::Freeze { secs: 1.5 })).await.unwrap();
-        assert!(matches!(rx_b.recv().await, Some(ServerMsg::Incoming(BoardEvent::Freeze { .. }))));
+        to_a.send(ClientMsg::Event(BoardEvent::SkillFired { skill: "freeze".into(), power: 1.0 })).await.unwrap();
+        assert!(matches!(rx_b.recv().await, Some(ServerMsg::Incoming(BoardEvent::SkillFired { .. }))));
+        assert!(matches!(rx_b.recv().await, Some(ServerMsg::Incoming(BoardEvent::Freeze { .. }))), "the freeze waited for its skill");
         to_a.send(ClientMsg::Event(BoardEvent::Junk { rows: 500 })).await.unwrap(); // impossible: dropped
-        to_a.send(ClientMsg::ToppedOut { score: 300 }).await.unwrap();
-        to_b.send(ClientMsg::ToppedOut { score: 300 }).await.unwrap();
+        for to in [&to_a, &to_b] {
+            to.send(ClientMsg::PieceLocked(one_lock(30))).await.unwrap();
+            to.send(ClientMsg::ToppedOut { score: 30 }).await.unwrap();
+        }
         let (end_a, _, _) = until_end(&mut rx_a).await;
         let (end_b, _, _) = until_end(&mut rx_b).await;
         for end in [end_a, end_b] {
@@ -424,11 +579,13 @@ mod tests {
         to_a.send(ClientMsg::ToppedOut { score: 9_999 }).await.unwrap();
         tokio::time::sleep(Duration::from_millis(3100)).await;
         assert!(rx_b.try_recv().is_err(), "bob heard nothing of ann during the countdown");
-        // After it, the scores that count: bob wins 300 to 100.
-        to_a.send(ClientMsg::ToppedOut { score: 100 }).await.unwrap();
-        to_b.send(ClientMsg::ToppedOut { score: 300 }).await.unwrap();
+        // After it, the scores that count: bob wins 30 to 10.
+        to_a.send(ClientMsg::PieceLocked(one_lock(10))).await.unwrap();
+        to_a.send(ClientMsg::ToppedOut { score: 10 }).await.unwrap();
+        to_b.send(ClientMsg::PieceLocked(one_lock(30))).await.unwrap();
+        to_b.send(ClientMsg::ToppedOut { score: 30 }).await.unwrap();
         let (end, _, _) = until_end(&mut rx_b).await;
-        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Win, your_score: 300, opponent_score: 100, .. }));
+        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Win, your_score: 30, opponent_score: 10, .. }));
     }
 
     #[tokio::test(start_paused = true)]
