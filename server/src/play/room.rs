@@ -39,7 +39,10 @@ use crate::sim::{
     outcome, Deck, Outcome,
 };
 
+/// The bot's board plays in steps of this much real time (times the speed).
 const TICK: Duration = Duration::from_millis(16);
+/// Steps the bot's board may take in one go to catch up after the server was busy.
+const MOST_BOT_STEPS: u32 = 8;
 /// How long match_end waits for a result to be saved.
 const RECORD_WAIT: Duration = Duration::from_secs(5);
 /// How long an effect waits for what pays for it (the rest of its frame's messages).
@@ -279,29 +282,48 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
     }
 
     // The countdown (VS screens): no game time, no bot, and players' boards are not sent on.
+    // Then game time is real time since play began, times the speed: the clock, not a count
+    // of ticks, so a busy server doesn't slow the match down.
     let play_at = Instant::now() + Duration::from_secs_f64(cfg.start_in);
+    let end_at = play_at + Duration::from_secs_f64(cfg.max_secs / cfg.speed);
+    let game_time = |now: Instant| now.saturating_duration_since(play_at).as_secs_f64() * cfg.speed;
+    // Only the bot needs ticks: its board plays in fixed steps until it catches up with the
+    // clock. A room of two players wakes only for what is due (time up, a player's time to
+    // come back, an effect that waited too long).
+    let bot = (0..2).find(|&i| matches!(sides[i].driver, Driver::Bot(_)));
     let dt = TICK.as_secs_f64() * cfg.speed;
-    let mut game_time = 0.0;
-    let mut ticker = tokio::time::interval(TICK);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut bot_time = 0.0;
+    let mut next_tick = play_at;
     // A loss for side `i`, from side 0's view.
     let lost = |i: usize| if i == 0 { Outcome::Loss } else { Outcome::Win };
     // None: stopped by a restart.
     let ended = 'play: loop {
+        let mut wake = end_at;
+        if bot.is_some() {
+            wake = wake.min(next_tick);
+        }
+        for side in &sides {
+            wake = side.away.into_iter().chain(side.held.first().map(|(since, _)| *since + HOLD)).fold(wake, Instant::min);
+        }
         tokio::select! {
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(wake) => {
                 let now = Instant::now();
-                if now < play_at {
-                    continue;
-                }
-                game_time += dt;
                 for i in 0..2 {
                     if sides[i].away.is_some_and(|until| now >= until) {
                         tracing::info!(room = %room_id, side = i, "player didn't come back");
                         break 'play Some((lost(i), EndReason::Disconnect));
                     }
-                    step_bot(&mut sides, i, dt);
                     expire(&room_id, &mut sides[i], i);
+                }
+                if let Some(b) = bot.filter(|_| now >= play_at) {
+                    let t = game_time(now);
+                    let mut steps = 0;
+                    while bot_time + dt <= t + 1e-9 && steps < MOST_BOT_STEPS {
+                        step_bot(&mut sides, b, dt);
+                        bot_time += dt;
+                        steps += 1;
+                    }
+                    next_tick = now + TICK;
                 }
             }
             Some(c) = control.recv() => {
@@ -352,18 +374,17 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                             }
                             sides[i].read = seq;
                         }
-                        // How far a game's clock can be: real seconds since play began.
-                        let clock = Instant::now().saturating_duration_since(play_at).as_secs_f64() * cfg.speed;
-                        from_player(&room_id, &mut sides, i, m, game_time, clock, cfg.speed);
+                        from_player(&room_id, &mut sides, i, m, game_time(Instant::now()), cfg.speed);
                     }
                 }
             }
         }
-        let time_up = game_time >= cfg.max_secs;
+        let time_up = Instant::now() >= end_at;
         if let Some(r) = outcome(sides[0].over, sides[0].score, sides[1].over, sides[1].score, time_up) {
             break Some((r, if time_up && !(sides[0].over && sides[1].over) { EndReason::Timeout } else { EndReason::Score }));
         }
     };
+    let secs = game_time(Instant::now()).min(cfg.max_secs).round();
     let refused: Vec<u32> = sides.iter().map(|s| s.referee.as_ref().map_or(0, |r| r.refused.values().sum())).collect();
     let shadow: Vec<String> = sides.iter().map(|s| s.shadow.as_ref().map_or("-".into(), Shadow::summary)).collect();
     rooms.stats.ended(ended.map(|(_, reason)| reason), refused.iter().sum(), &shadow);
@@ -375,23 +396,26 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                 let _ = out.try_send((0, super::error("server_restarting", super::RESTARTING)));
             }
         }
-        tracing::info!(room = %room_id, secs = game_time.round(), ?refused, ?shadow, "match stopped: the server is restarting");
+        tracing::info!(room = %room_id, secs, ?refused, ?shadow, "match stopped: the server is restarting");
         rooms.map.lock().unwrap().remove(&room_id);
         return;
     };
 
     // Each player's result is saved first (a player who left too: leaving is a loss), so
-    // match_end can carry their trophies. A slow database only leaves them out.
-    for (i, r) in [(0, result), (1, result.flip())] {
-        let trophies = match sides[i].record.take() {
+    // match_end can carry their trophies. Both at once; a slow database only leaves them out.
+    let save = |record: Option<Recorder>, r: Outcome| async move {
+        match record {
             Some(save) => tokio::time::timeout(RECORD_WAIT, save(r)).await.ok().flatten(),
             None => None,
-        };
+        }
+    };
+    let saved = tokio::join!(save(sides[0].record.take(), result), save(sides[1].record.take(), result.flip()));
+    for (i, r, trophies) in [(0, result, saved.0), (1, result.flip(), saved.1)] {
         let your_score = sides[i].score;
         let opponent_score = sides[1 - i].score;
         sides[i].send(ServerMsg::MatchEnd { result: r, reason, your_score, opponent_score, trophies });
     }
-    tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), ?refused, ?shadow, "match ended");
+    tracing::info!(room = %room_id, ?result, ?reason, secs, ?refused, ?shadow, "match ended");
     #[cfg(test)]
     SHADOWS.lock().unwrap().push((room_id.clone(), shadow));
     drop(playing); // a restart waits for playing rooms, not for late resumes
@@ -482,15 +506,15 @@ fn deliver(to: &mut Side, e: BoardEvent) {
     }
 }
 
-/// A message from player `i` at game time `t`, after its referee's say. `clock`: the most
-/// game time their board can have run. Their shadow board, if any, sees it first.
-fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64, clock: f64, speed: f64) {
+/// A message from player `i` at game time `t` (the most game time their board can have
+/// run), after its referee's say. Their shadow board, if any, sees it first.
+fn from_player(room: &str, sides: &mut [Side], i: usize, m: ClientMsg, t: f64, speed: f64) {
     if sides[i].over {
         return; // a board that already topped out keeps its final score
     }
     if let Some(s) = sides[i].shadow.as_mut() {
         match &m {
-            ClientMsg::Placed(p) => s.placed(p, clock, speed),
+            ClientMsg::Placed(p) => s.placed(p, t, speed),
             ClientMsg::Event(e) => {
                 if let Some(effect) = e.effect() {
                     s.event(effect);
@@ -1231,5 +1255,50 @@ mod tests {
         assert!(saved.lock().unwrap().is_empty(), "nothing saved");
         assert_eq!((s.ended, s.bot_rooms), ([0, 0, 0, 1], 0));
         assert!(lobby.rooms.get("anything").is_none() && lobby.rooms.map.lock().unwrap().is_empty());
+    }
+
+    /// A room of two players has no ticker: it still ends on time, drops an effect nothing
+    /// paid for after HOLD, and both results are saved at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_pvp_room_wakes_when_something_is_due() {
+        let saving = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = || -> Recorder {
+            let saving = saving.clone();
+            Box::new(move |_| {
+                saving.lock().unwrap().push(Instant::now());
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await; // a slow database
+                    None
+                })
+            })
+        };
+        let cfg = Config { bots: false, max_secs: 80.0, start_in: 2.0, ..fast() }; // 10 s of real time
+        let rooms = Rooms::default();
+        let (mut a, to_a, mut rx_a) = seat("ann");
+        let (mut b, _to_b, mut rx_b) = seat("bob");
+        a.record = Some(recorder());
+        b.record = Some(recorder());
+        let t0 = Instant::now();
+        start(cfg, rooms.clone(), a, Some(b));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        to_a.send(ClientMsg::Event(BoardEvent::Freeze { secs: 1.5 })).await.unwrap(); // no skill fired
+        let mut freezes = 0;
+        let end = loop {
+            match rx_b.recv().await.unwrap() {
+                ServerMsg::Incoming(BoardEvent::Freeze { .. }) => freezes += 1,
+                m @ ServerMsg::MatchEnd { .. } => break m,
+                _ => {}
+            }
+        };
+        assert_eq!(freezes, 0);
+        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Draw, reason: EndReason::Timeout, .. }));
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_secs(13) && took < Duration::from_millis(13_100), "2 s countdown + 10 s + 1 s saving: {took:?}");
+        let saves = saving.lock().unwrap().clone();
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0], saves[1], "both saved at once");
+        assert!(matches!(rx_a.recv().await, Some(ServerMsg::MatchStart { .. })));
+        let s = rooms.stats.take(false);
+        assert_eq!((s.ended, s.refused), ([0, 1, 0, 0], 1), "the freeze was refused after waiting");
     }
 }

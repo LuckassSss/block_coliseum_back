@@ -97,8 +97,11 @@ async fn register(
     let c = credentials(body)?;
     let hash = blocking(move || bcrypt::hash(c.password, BCRYPT_COST)).await??;
     let id = Uuid::new_v4();
+    // The profile row too, so progress requests find it (one statement: both or neither).
     let added = sqlx::query(
-        "INSERT INTO players (id, login, password_hash) VALUES ($1, $2, $3) ON CONFLICT (login) DO NOTHING",
+        "WITH p AS (INSERT INTO players (id, login, password_hash) VALUES ($1, $2, $3)
+                    ON CONFLICT (login) DO NOTHING RETURNING id)
+         INSERT INTO profiles (player_id) SELECT id FROM p",
     )
     .bind(id)
     .bind(&c.login)

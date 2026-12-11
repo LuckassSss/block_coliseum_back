@@ -1,6 +1,8 @@
 //! The progress API. Every request reads the player's profile row with FOR UPDATE, so two
 //! requests of one player run one after the other, applies one change (mod.rs) and writes
-//! the profile, ledger rows, items and reports in the same transaction.
+//! the profile, ledger rows, items and reports in the same transaction. Round trips are
+//! kept few: the row is made at register (and here only for accounts from before that),
+//! and the rows a change adds go in one INSERT per table.
 //!
 //! GET  /v1/profile                  -> {profile}
 //! POST /v1/profile/sync             {reports: [Report]} -> {profile, reports: [{id, result, coins, message}]}
@@ -58,63 +60,79 @@ fn body<T: DeserializeOwned>(b: Result<Json<T>, JsonRejection>) -> Result<T, Api
     b.map(|Json(t)| t).map_err(|e| ApiError::invalid(format!("Bad request: {}", e.body_text())))
 }
 
-type Row = (
-    i64,
-    i64,
-    i32,
-    i32,
-    Jsonb<std::collections::BTreeMap<String, usize>>,
-    Jsonb<std::collections::BTreeMap<String, i64>>,
-    Jsonb<Vec<String>>,
-    String,
-    Option<String>,
-    Jsonb<Vec<DailyQuest>>,
-    bool,
-    bool,
-    i64,
-    Jsonb<Vec<Vec<String>>>,
-    i16,
-    i32,
-);
+/// A profiles row as `load` reads it.
+#[derive(sqlx::FromRow)]
+struct Row {
+    coins: i64,
+    gems: i64,
+    beaten: i32,
+    main_claimed: i32,
+    mission_tiers: Jsonb<std::collections::BTreeMap<String, usize>>,
+    stats: Jsonb<std::collections::BTreeMap<String, i64>>,
+    deck: Jsonb<Vec<String>>,
+    board_skin: String,
+    daily_date: Option<String>,
+    daily: Jsonb<Vec<DailyQuest>>,
+    daily_bonus: bool,
+    imported: bool,
+    version: i64,
+    decks: Jsonb<Vec<Vec<String>>>,
+    active_deck: i16,
+    trophies: i32,
+}
 
-/// The player's profile, locked until the transaction ends; made on first use.
-async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profile, i64), ApiError> {
+/// Locks the player's profile row until the transaction ends, making it first if the
+/// account has none yet (accounts from before register made one). Returns the row's
+/// columns `T`.
+async fn lock_profile<T>(tx: &mut Transaction<'_, Postgres>, player: Uuid, columns: &str) -> Result<T, sqlx::Error>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
+    let select = format!("SELECT {columns} FROM profiles WHERE player_id = $1 FOR UPDATE");
+    if let Some(row) = sqlx::query_as(&select).bind(player).fetch_optional(&mut **tx).await? {
+        return Ok(row);
+    }
     sqlx::query("INSERT INTO profiles (player_id) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(player)
         .execute(&mut **tx)
         .await?;
-    let r: Row = sqlx::query_as(
-        "SELECT coins, gems, beaten, main_claimed, mission_tiers, stats, deck, board_skin,
-                daily_date::text, daily, daily_bonus, imported_at IS NOT NULL, version,
-                decks, active_deck, trophies
-         FROM profiles WHERE player_id = $1 FOR UPDATE",
+    sqlx::query_as(&select).bind(player).fetch_one(&mut **tx).await
+}
+
+/// The player's profile, locked until the transaction ends.
+async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profile, i64), ApiError> {
+    let r: Row = lock_profile(
+        tx,
+        player,
+        "coins, gems, beaten, main_claimed, mission_tiers, stats, deck, board_skin,
+         daily_date::text AS daily_date, daily, daily_bonus, imported_at IS NOT NULL AS imported,
+         version, decks, active_deck, trophies",
     )
-    .bind(player)
-    .fetch_one(&mut **tx)
     .await?;
+    // After the lock: a request that waited for it sees the items the one before it added.
     let owned: Vec<String> = sqlx::query_scalar("SELECT item FROM owned_items WHERE player_id = $1 ORDER BY created_at, item")
         .bind(player)
         .fetch_all(&mut **tx)
         .await?;
-    let (decks, active_deck) = Profile::stored_decks(r.6 .0, r.13 .0, r.14.max(0) as usize);
+    let (decks, active_deck) = Profile::stored_decks(r.deck.0, r.decks.0, r.active_deck.max(0) as usize);
     let p = Profile {
-        coins: r.0,
-        gems: r.1,
-        beaten: r.2 as usize,
-        main_claimed: r.3 as usize,
-        mission_tiers: r.4 .0,
-        stats: r.5 .0,
+        coins: r.coins,
+        gems: r.gems,
+        beaten: r.beaten as usize,
+        main_claimed: r.main_claimed as usize,
+        mission_tiers: r.mission_tiers.0,
+        stats: r.stats.0,
         decks,
         active_deck,
-        board: r.7,
-        daily_date: r.8,
-        daily: r.9 .0,
-        daily_bonus: r.10,
+        board: r.board_skin,
+        daily_date: r.daily_date,
+        daily: r.daily.0,
+        daily_bonus: r.daily_bonus,
         owned,
-        imported: r.11,
-        trophies: r.15 as i64,
+        imported: r.imported,
+        trophies: r.trophies as i64,
     };
-    Ok((p, r.12))
+    Ok((p, r.version))
 }
 
 /// Writes the profile and what changed with it; returns the new version.
@@ -144,24 +162,26 @@ async fn save(tx: &mut Transaction<'_, Postgres>, player: Uuid, p: &Profile, ch:
     .bind(p.active_deck as i16)
     .fetch_one(&mut **tx)
     .await?;
-    for e in &ch.ledger {
+    if !ch.ledger.is_empty() {
+        let column = |f: fn(&super::Entry) -> i64| ch.ledger.iter().map(f).collect::<Vec<i64>>();
         sqlx::query(
-            "INSERT INTO ledger (player_id, reason, coins, gems, coins_after, gems_after) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO ledger (player_id, reason, coins, gems, coins_after, gems_after)
+             SELECT $1, * FROM UNNEST($2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[])",
         )
         .bind(player)
-        .bind(&e.reason)
-        .bind(e.coins)
-        .bind(e.gems)
-        .bind(e.coins_after)
-        .bind(e.gems_after)
+        .bind(ch.ledger.iter().map(|e| e.reason.as_str()).collect::<Vec<_>>())
+        .bind(column(|e| e.coins))
+        .bind(column(|e| e.gems))
+        .bind(column(|e| e.coins_after))
+        .bind(column(|e| e.gems_after))
         .execute(&mut **tx)
         .await?;
     }
-    for (item, source) in &ch.items {
-        sqlx::query("INSERT INTO owned_items (player_id, item, source) VALUES ($1, $2, $3)")
+    if !ch.items.is_empty() {
+        sqlx::query("INSERT INTO owned_items (player_id, item, source) SELECT $1, * FROM UNNEST($2::text[], $3::text[])")
             .bind(player)
-            .bind(item)
-            .bind(source)
+            .bind(ch.items.iter().map(|(item, _)| item.as_str()).collect::<Vec<_>>())
+            .bind(ch.items.iter().map(|(_, source)| *source).collect::<Vec<&str>>())
             .execute(&mut **tx)
             .await?;
     }
@@ -257,21 +277,23 @@ async fn sync(
     if p != before {
         version = save(&mut tx, player, &p, &ch).await?;
     }
-    for (id, r) in applied {
+    if !applied.is_empty() {
+        let column = |f: fn(&Report) -> i32| applied.iter().map(|(_, r)| f(r)).collect::<Vec<i32>>();
         sqlx::query(
             "INSERT INTO reports (player_id, id, stage, won, score, lines, sent, quads, skills, seconds)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             SELECT $1, * FROM UNNEST($2::uuid[], $3::int[], $4::bool[], $5::bigint[], $6::int[], $7::int[],
+                                      $8::int[], $9::int[], $10::real[])",
         )
         .bind(player)
-        .bind(id)
-        .bind(r.stage as i32)
-        .bind(r.won)
-        .bind(r.score)
-        .bind(r.lines as i32)
-        .bind(r.sent as i32)
-        .bind(r.quads as i32)
-        .bind(r.skills_total() as i32)
-        .bind(r.seconds as f32)
+        .bind(applied.iter().map(|(id, _)| *id).collect::<Vec<Uuid>>())
+        .bind(column(|r| r.stage as i32))
+        .bind(applied.iter().map(|(_, r)| r.won).collect::<Vec<bool>>())
+        .bind(applied.iter().map(|(_, r)| r.score).collect::<Vec<i64>>())
+        .bind(column(|r| r.lines as i32))
+        .bind(column(|r| r.sent as i32))
+        .bind(column(|r| r.quads as i32))
+        .bind(column(|r| r.skills_total() as i32))
+        .bind(applied.iter().map(|(_, r)| r.seconds as f32).collect::<Vec<f32>>())
         .execute(&mut *tx)
         .await?;
     }
@@ -396,14 +418,7 @@ async fn import(
 pub async fn record_online_match(db: PgPool, player: Uuid, result: Outcome) -> Option<TrophyChange> {
     let saved = async {
         let mut tx = db.begin().await?;
-        sqlx::query("INSERT INTO profiles (player_id) VALUES ($1) ON CONFLICT DO NOTHING")
-            .bind(player)
-            .execute(&mut *tx)
-            .await?;
-        let old: i32 = sqlx::query_scalar("SELECT trophies FROM profiles WHERE player_id = $1 FOR UPDATE")
-            .bind(player)
-            .fetch_one(&mut *tx)
-            .await?;
+        let (old,): (i32,) = lock_profile(&mut tx, player, "trophies").await?;
         let total = content().trophies.after(old as i64, result);
         sqlx::query(
             "UPDATE profiles SET trophies = $2,
