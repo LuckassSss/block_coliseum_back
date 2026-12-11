@@ -69,6 +69,27 @@ pub struct Stages {
     pub rewards: Vec<i64>,
 }
 
+/// Trophies for an online match's result (content/trophies.json); a total never goes
+/// below 0. The trophy road's tiers are names for the game only.
+#[derive(Debug, Deserialize)]
+pub struct Trophies {
+    pub win: i64,
+    pub loss: i64,
+    pub draw: i64,
+}
+
+impl Trophies {
+    /// The total after a match that ended `r` with `old` trophies.
+    pub fn after(&self, old: i64, r: super::Outcome) -> i64 {
+        let add = match r {
+            super::Outcome::Win => self.win,
+            super::Outcome::Loss => self.loss,
+            super::Outcome::Draw => self.draw,
+        };
+        (old + add).max(0)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Mission {
     pub stat: String,
@@ -150,6 +171,7 @@ pub struct Content {
     pub daily_bonus: Reward,
     /// The main quests, done in order.
     pub main: Vec<Goal>,
+    pub trophies: Trophies,
 }
 
 /// The rules, read from content.json once.
@@ -263,6 +285,10 @@ impl Content {
             }
         }
         Tuning::new(self)?;
+        let t = &self.trophies;
+        if t.win < 0 || t.loss > 0 || t.win < t.draw || t.draw < t.loss {
+            return Err(format!("trophies: win {}, draw {}, loss {} (win >= draw >= loss, win >= 0 >= loss)", t.win, t.draw, t.loss));
+        }
         if self.skin(&self.default_board).map(|s| s.kind) != Some(Kind::Board) {
             return Err(format!("default board {}", self.default_board));
         }
@@ -347,6 +373,14 @@ mod tests {
         assert_eq!(c.default_owned().len(), 1 + 3 * 9);
     }
 
+    #[test]
+    fn trophies_never_go_below_zero() {
+        use crate::sim::Outcome::*;
+        let t = &content().trophies;
+        assert_eq!((t.after(0, Win), t.after(100, Loss), t.after(100, Draw)), (30, 80, 100));
+        assert_eq!((t.after(0, Loss), t.after(5, Loss), t.after(20, Loss)), (0, 0, 0), "floor 0");
+    }
+
     /// A few numbers checked against the game's rules (Campaign.reward, REPLAY_SHARE,
     /// SKINS, MAIN): a wrong export or a misread field shows up here.
     #[test]
@@ -366,6 +400,7 @@ mod tests {
         assert_eq!(c.main[9].reward.gems, 20);
         assert_eq!((c.daily_bonus.coins, c.daily_bonus.gems, c.daily_count), (100, 10, 3));
         assert_eq!(c.daily[0].reward, Reward { coins: 100, ..Default::default() });
+        assert_eq!((c.trophies.win, c.trophies.loss, c.trophies.draw), (30, -20, 0));
         assert_eq!((c.mission_rewards[5].coins, c.mission_rewards[5].gems), (500, 20));
         assert_eq!((c.mission_level.every, c.mission_level.reward.gems), (5, 20));
         assert_eq!(c.missions[0].targets, [5, 10, 20, 30, 40, 50]);

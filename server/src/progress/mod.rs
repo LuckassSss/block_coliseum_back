@@ -98,6 +98,9 @@ pub struct Profile {
     pub owned: Vec<String>,
     /// The phone's local progress was uploaded (once).
     pub imported: bool,
+    /// From online matches only (`routes::record_online_match`); never below 0. Requests
+    /// here only read it, so their saves leave it alone.
+    pub trophies: i64,
 }
 
 /// One coin/gem change, as it goes into the ledger.
@@ -272,6 +275,7 @@ impl Profile {
             daily_bonus: false,
             owned: Vec::new(),
             imported: false,
+            trophies: 0,
         }
     }
 
@@ -829,6 +833,7 @@ impl Profile {
             daily_bonus: self.daily_bonus,
             imported: self.imported,
             importable: self.importable(),
+            trophies: self.trophies,
         }
     }
 }
@@ -880,6 +885,7 @@ pub struct View {
     /// Nothing earned yet and nothing uploaded: POST /v1/profile/import would take the
     /// phone's progress.
     pub importable: bool,
+    pub trophies: i64,
 }
 
 #[cfg(test)]

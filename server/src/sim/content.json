@@ -628,6 +628,11 @@
     "drill",
     "freeze"
   ],
+  "trophies": {
+    "draw": 0,
+    "loss": -20,
+    "win": 30
+  },
   "unlocks": [
     [
       "drill",

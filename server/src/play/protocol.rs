@@ -15,7 +15,9 @@
 //!                 room ignores everything but leaving
 //!   opponent_board BoardState
 //!   incoming      BoardEvent: apply it to your board (skill_fired: show it on theirs)
-//!   match_end     {result: win|loss|draw, reason: score|timeout|disconnect, your_score, opponent_score}
+//!   match_end     {result: win|loss|draw, reason: score|timeout|disconnect, your_score, opponent_score,
+//!                 trophies?: {change, total}}: trophies only when they were saved (a database
+//!                 error leaves it out); older games ignore it, so no new protocol version
 //!   error         {code, message}: message is for the player; the server closes after some codes
 //!
 //! One match per connection: after match_end the server closes it. Connect again to play again.
@@ -48,8 +50,22 @@ pub enum ServerMsg {
     MatchStart { room_id: String, seed: String, start_in: f64, you: PlayerInfo, opponent: PlayerInfo, rules: Rules },
     OpponentBoard(BoardState),
     Incoming(BoardEvent),
-    MatchEnd { result: Outcome, reason: EndReason, your_score: i64, opponent_score: i64 },
+    MatchEnd {
+        result: Outcome,
+        reason: EndReason,
+        your_score: i64,
+        opponent_score: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trophies: Option<TrophyChange>,
+    },
     Error { code: String, message: String },
+}
+
+/// A player's trophies after a match: how many it added (negative: lost) and the new total.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TrophyChange {
+    pub change: i64,
+    pub total: i64,
 }
 
 /// The deck as the game saves it (`Loadout.to_dict`).
@@ -230,7 +246,7 @@ mod tests {
         assert_eq!(v["payload"]["seed"], "18446744073709551615", "the seed is a string: JSON numbers lose bits");
         assert_eq!(v["payload"]["opponent"]["is_bot"], true);
         assert_eq!(v["payload"]["start_in"], 3.0);
-        let end = ServerMsg::MatchEnd { result: Outcome::Draw, reason: EndReason::Timeout, your_score: 3, opponent_score: 3 };
+        let end = ServerMsg::MatchEnd { result: Outcome::Draw, reason: EndReason::Timeout, your_score: 3, opponent_score: 3, trophies: None };
         assert_eq!(
             serde_json::to_value(&end).unwrap(),
             json!({"type": "match_end", "payload": {"result": "draw", "reason": "timeout", "your_score": 3, "opponent_score": 3}})

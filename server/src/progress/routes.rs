@@ -35,6 +35,8 @@ use sqlx::{types::Json as Jsonb, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{limits, today, Changes, DailyQuest, Import, Profile, Report};
+use crate::play::protocol::TrophyChange;
+use crate::sim::{content, Outcome};
 use crate::api::{signed_in_player, ApiError};
 
 pub fn router(db: PgPool) -> Router {
@@ -72,6 +74,7 @@ type Row = (
     i64,
     Jsonb<Vec<Vec<String>>>,
     i16,
+    i32,
 );
 
 /// The player's profile, locked until the transaction ends; made on first use.
@@ -83,7 +86,7 @@ async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profi
     let r: Row = sqlx::query_as(
         "SELECT coins, gems, beaten, main_claimed, mission_tiers, stats, deck, board_skin,
                 daily_date::text, daily, daily_bonus, imported_at IS NOT NULL, version,
-                decks, active_deck
+                decks, active_deck, trophies
          FROM profiles WHERE player_id = $1 FOR UPDATE",
     )
     .bind(player)
@@ -109,6 +112,7 @@ async fn load(tx: &mut Transaction<'_, Postgres>, player: Uuid) -> Result<(Profi
         daily_bonus: r.10,
         owned,
         imported: r.11,
+        trophies: r.15 as i64,
     };
     Ok((p, r.12))
 }
@@ -385,20 +389,40 @@ async fn import(
     Ok(Json(v))
 }
 
-/// Counts a finished online match for the player (main quest "Play an online match").
-/// The match was played on the server, so no report is needed. Online matches pay nothing.
-pub async fn count_online_match(db: PgPool, player: Uuid) {
-    let done = sqlx::query(
-        "INSERT INTO profiles (player_id, stats) VALUES ($1, '{\"online_played\": 1}')
-         ON CONFLICT (player_id) DO UPDATE SET
-             stats = jsonb_set(profiles.stats, '{online_played}',
-                 to_jsonb(COALESCE((profiles.stats->>'online_played')::bigint, 0) + 1)),
-             version = profiles.version + 1, updated_at = now()",
-    )
-    .bind(player)
-    .execute(&db)
-    .await;
-    if let Err(e) = done {
-        tracing::warn!("counting an online match failed: {e}");
+/// Saves a finished online match for the player: it counts for the main quest "Play an
+/// online match" (any result) and changes their trophies (content.trophies, never below 0).
+/// The match was played on the server, so no report is needed; online matches pay nothing.
+/// Returns the trophies, or None when the database failed (logged).
+pub async fn record_online_match(db: PgPool, player: Uuid, result: Outcome) -> Option<TrophyChange> {
+    let saved = async {
+        let mut tx = db.begin().await?;
+        sqlx::query("INSERT INTO profiles (player_id) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(player)
+            .execute(&mut *tx)
+            .await?;
+        let old: i32 = sqlx::query_scalar("SELECT trophies FROM profiles WHERE player_id = $1 FOR UPDATE")
+            .bind(player)
+            .fetch_one(&mut *tx)
+            .await?;
+        let total = content().trophies.after(old as i64, result);
+        sqlx::query(
+            "UPDATE profiles SET trophies = $2,
+                 stats = jsonb_set(stats, '{online_played}', to_jsonb(COALESCE((stats->>'online_played')::bigint, 0) + 1)),
+                 version = version + 1, updated_at = now()
+             WHERE player_id = $1",
+        )
+        .bind(player)
+        .bind(total as i32)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(TrophyChange { change: total - old as i64, total })
+    };
+    match saved.await {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!("saving an online match failed: {e}");
+            None
+        }
     }
 }

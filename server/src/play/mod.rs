@@ -38,7 +38,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::sim::Deck;
-use protocol::{ClientMsg, DeckData, ServerMsg, PROTOCOL_VERSION};
+use protocol::{ClientMsg, DeckData, ServerMsg, TrophyChange, PROTOCOL_VERSION};
+
+/// Saves a player's match result (trophies, online_played) once the room decided it, even
+/// when they already left; answers their trophies, or None when it couldn't be saved.
+pub type Recorder = Box<
+    dyn FnOnce(crate::sim::Outcome) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<TrophyChange>> + Send>>
+        + Send,
+>;
 
 /// Messages a slow connection may have waiting before it counts as gone.
 const QUEUE: usize = 256;
@@ -99,6 +106,8 @@ pub struct Seat {
     pub deck_data: DeckData,
     pub out: mpsc::Sender<ServerMsg>,
     pub inbox: mpsc::Receiver<ClientMsg>,
+    /// None in tests: nothing is saved.
+    pub record: Option<Recorder>,
 }
 
 impl Seat {
@@ -218,7 +227,9 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                         }
                         let (in_tx, in_rx) = mpsc::channel(QUEUE);
                         to_room = Some(in_tx);
-                        lobby.join(Seat { name: login.clone(), deck_data: deck, out: out_tx.clone(), inbox: in_rx });
+                        let db = db.clone();
+                        let record: Recorder = Box::new(move |r| Box::pin(crate::progress::routes::record_online_match(db, id, r)));
+                        lobby.join(Seat { name: login.clone(), deck_data: deck, out: out_tx.clone(), inbox: in_rx, record: Some(record) });
                     }
                     (ClientMsg::JoinQueue { .. }, Some(_)) => {}
                     (m, Some(tx)) => {
@@ -230,11 +241,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                 }
             }
             Some(out) = out_rx.recv() => {
-                let last = matches!(out, ServerMsg::MatchEnd { .. });
-                if last {
-                    // The room played the match, so the server counts it (any result).
-                    tokio::spawn(crate::progress::routes::count_online_match(db.clone(), id));
-                }
+                let last = matches!(out, ServerMsg::MatchEnd { .. }); // the room saved the result
                 if !send(&mut socket, &out).await || last {
                     break;
                 }

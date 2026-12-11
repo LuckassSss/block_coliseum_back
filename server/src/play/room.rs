@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     protocol::{BoardEvent, BoardState, ClientMsg, EndReason, PlayerInfo, Rules, ServerMsg},
-    Config, Seat,
+    Config, Recorder, Seat,
 };
 use crate::sim::{
     board::{Board, Passive},
@@ -20,6 +20,8 @@ use crate::sim::{
 };
 
 const TICK: Duration = Duration::from_millis(16);
+/// How long match_end waits for a result to be saved.
+const RECORD_WAIT: Duration = Duration::from_secs(5);
 
 /// The server's player: a board and the bot that plays it.
 struct Robot {
@@ -37,6 +39,7 @@ enum Driver {
 struct Side {
     info: PlayerInfo,
     driver: Driver,
+    record: Option<Recorder>,
     score: i64,
     over: bool,
     redline: i32,
@@ -77,6 +80,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                 sides.push(Side {
                     info: PlayerInfo { name: seat.name, is_bot: false, deck: seat.deck_data },
                     driver: Driver::Human(seat.out),
+                    record: seat.record,
                     score: 0,
                     over: false,
                     redline: 0,
@@ -98,6 +102,7 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
                         bot: Bot::for_stage(cfg.bot_stage, rand::random()),
                         shown: (-1, false, -1, -1),
                     })),
+                    record: None,
                     score: 0,
                     over: false,
                     redline: 0,
@@ -158,12 +163,19 @@ async fn run(cfg: Config, a: Seat, b: Option<Seat>) {
         }
     };
 
+    // Each player's result is saved first (a player who left too: leaving is a loss), so
+    // match_end can carry their trophies. A slow database only leaves them out.
     for (i, r) in [(0, result), (1, result.flip())] {
+        let trophies = match sides[i].record.take() {
+            Some(save) => tokio::time::timeout(RECORD_WAIT, save(r)).await.ok().flatten(),
+            None => None,
+        };
         sides[i].send(ServerMsg::MatchEnd {
             result: r,
             reason,
             your_score: sides[i].score,
             opponent_score: sides[1 - i].score,
+            trophies,
         });
     }
     tracing::info!(room = %room_id, ?result, ?reason, secs = game_time.round(), "match ended");
@@ -253,6 +265,7 @@ fn from_player(sides: &mut [Side], i: usize, m: ClientMsg) {
 mod tests {
     use super::super::{protocol::DeckData, Lobby};
     use super::*;
+    use crate::play::protocol::TrophyChange;
 
     fn seat(name: &str) -> (Seat, mpsc::Sender<ClientMsg>, mpsc::Receiver<ServerMsg>) {
         let (out_tx, out_rx) = mpsc::channel(4096);
@@ -264,6 +277,7 @@ mod tests {
             deck_data: DeckData { version: 1, skins: looks },
             out: out_tx,
             inbox: in_rx,
+            record: None,
         };
         (seat, in_tx, out_rx)
     }
@@ -335,6 +349,32 @@ mod tests {
         to_room.send(ClientMsg::Leave).await.unwrap();
         let (end, _, _) = until_end(&mut rx).await;
         assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Loss, reason: EndReason::Disconnect, .. }));
+    }
+
+    /// Results are saved for both players, the one who left too, and match_end carries
+    /// the trophies.
+    #[tokio::test(start_paused = true)]
+    async fn results_are_saved_even_for_a_player_who_left() {
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = |name: &'static str| -> Recorder {
+            let saved = saved.clone();
+            Box::new(move |r| {
+                saved.lock().unwrap().push((name, r));
+                Box::pin(async move { Some(TrophyChange { change: if r == Outcome::Win { 30 } else { -20 }, total: 100 }) })
+            })
+        };
+        let lobby = Lobby::new(Config { bots: false, ..fast() });
+        let (mut a, to_a, rx_a) = seat("ann");
+        let (mut b, _to_b, mut rx_b) = seat("bob");
+        a.record = Some(recorder("ann"));
+        b.record = Some(recorder("bob"));
+        lobby.join(a);
+        lobby.join(b);
+        drop(to_a); // ann closed the game mid-match
+        drop(rx_a);
+        let (end, _, _) = until_end(&mut rx_b).await;
+        assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Win, trophies: Some(TrophyChange { change: 30, total: 100 }), .. }));
+        assert_eq!(*saved.lock().unwrap(), [("ann", Outcome::Loss), ("bob", Outcome::Win)]);
     }
 
     #[tokio::test(start_paused = true)]
