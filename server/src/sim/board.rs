@@ -298,7 +298,7 @@ pub struct Board {
     /// Rows the Mirrors of the current lock's clear added up to.
     mirror_chain: i32,
     /// Locked pieces with blocks still on the board, oldest first: (piece id, shape).
-    alive: Vec<(i32, usize)>,
+    pub(super) alive: Vec<(i32, usize)>,
     /// Skills fired and their power, for whoever runs the match to show and empty.
     pub fired: Vec<(Skill, f64)>,
     pub unlocked: Vec<Skill>,
@@ -677,19 +677,23 @@ impl Board {
         }
     }
 
-    /// Fires the skill of every piece with no blocks left, repeating for chains.
-    fn fire_destroyed(&mut self, mut rows: i32) {
+    /// Fires the skill of every piece with no blocks left, repeating for chains. Today's
+    /// Freeze pieces don't fire here: true if any went, and the lock fires one Freeze.
+    fn fire_destroyed(&mut self, mut rows: i32) -> bool {
+        let mut froze = false;
         while !self.over {
             let present: std::collections::HashSet<i32> =
                 self.grid.iter().filter(|&&v| v >= OWNER).map(|&v| v / OWNER).collect();
             let gone: Vec<(i32, usize)> = self.alive.iter().copied().filter(|(id, _)| !present.contains(id)).collect();
             if gone.is_empty() {
-                return;
+                break;
             }
             for (id, t) in gone {
                 self.alive.retain(|&(a, _)| a != id);
-                if let Some(skill) = self.skills[t] {
-                    if self.unlocked.contains(&skill) {
+                if let Some(skill) = self.skills[t].filter(|s| self.unlocked.contains(s)) {
+                    if skill == Skill::Freeze && !self.legacy {
+                        froze = true;
+                    } else {
                         let p = self.power(skill, rows);
                         self.fire(skill, p);
                     }
@@ -697,11 +701,20 @@ impl Board {
             }
             rows = 1;
         }
+        froze
     }
 
+    /// Blocks on the board (junk included).
+    fn blocks(&self) -> usize {
+        self.grid.iter().filter(|&&v| v != 0).count()
+    }
+
+    /// Fires `skill` at strength `p`. Today's Freeze: `p` is the blocks its lock destroyed in
+    /// rows' worth (blocks / W), with no set bonus, so it's reported as power 1.
     pub fn fire(&mut self, skill: Skill, p: f64) {
         let t = tuning();
-        self.fired.push((skill, p));
+        let shown = if skill == Skill::Freeze && !self.legacy { 1.0 } else { p };
+        self.fired.push((skill, shown));
         match skill {
             Skill::Drill => {
                 let (tx, ty) = self.top_block();
@@ -770,7 +783,9 @@ impl Board {
                 }
             }
             Skill::Freeze if self.legacy => self.outbox.push(Effect::Freeze(LEGACY_FREEZE_SECS * p)),
-            Skill::Freeze => self.held += t.freeze_secs * p,
+            // Onto a running freeze the longer counts: adding up held strong players almost
+            // all the time.
+            Skill::Freeze => self.held = self.held.max(t.freeze_secs * p),
             Skill::Bomb => {
                 let (tx, ty) = self.top_block();
                 let r = roundi(t.bomb_radius * p) + t.nova_size * self.passive(Passive::Nova);
@@ -831,10 +846,15 @@ impl Board {
             self.grid[gy as usize * W + (self.px + vx) as usize] = self.typ as i32 + 1 + OWNER * self.piece_id;
         }
         self.alive.push((self.piece_id, self.typ));
+        let blocks = self.blocks();
         let cleared = clear_full_rows(&mut self.grid);
         if cleared > 0 {
             self.on_clear(cleared);
-            self.fire_destroyed(cleared);
+            if self.fire_destroyed(cleared) {
+                // One Freeze, sized by the blocks the whole chain destroyed.
+                let rows = (blocks - self.blocks()) as f64 / W as f64;
+                self.fire(Skill::Freeze, rows);
+            }
         } else if self.pending_garbage > 0 {
             self.add_garbage(self.pending_garbage);
             self.pending_garbage = 0;

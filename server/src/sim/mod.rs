@@ -87,7 +87,7 @@ pub fn outcome(a_over: bool, a_score: i64, b_over: bool, b_score: i64, time_up: 
 
 #[cfg(test)]
 mod tests {
-    use super::board::{tuning, Board, Effect, Passive, Skill, GARBAGE, H, W};
+    use super::board::{tuning, Board, Effect, Passive, Skill, GARBAGE, H, LEGACY_FREEZE_SECS, W};
     use super::bot::Bot;
     use super::*;
 
@@ -153,9 +153,9 @@ mod tests {
         c.record = true;
         let (mut ba, mut bc) = (Bot::new(0.22, 0.08, 1), Bot::new(0.22, 0.08, 2));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, false);
-        assert_eq!(summary(f, &a, &c), [11928, 51824, 46290, 76, 71, 14, 13, 212, 213], "default decks");
+        assert_eq!(summary(f, &a, &c), [11928, 52026, 46406, 76, 71, 14, 13, 212, 213], "default decks");
         // The game reports the same locks the server replays (play/shadow.rs).
-        assert_eq!([placements(&a), placements(&c)], [[211, 2618345605, 19998976], [212, 2682165933, 20237408]], "placements");
+        assert_eq!([placements(&a), placements(&c)], [[211, 2619355605, 19998976], [212, 2682745933, 20237408]], "placements");
 
         let mut a = Board::new(99);
         let mut c = Board::new(99);
@@ -163,7 +163,7 @@ mod tests {
         c.set_loadout([Some(Skill::Lift); 9], [None; 9]);
         let (mut ba, mut bc) = (Bot::new(0.15, 0.05, 3), Bot::new(0.3, 0.1, 4));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, true);
-        assert_eq!(summary(f, &a, &c), [83890, 4865036, 3584, 834, 16, 90, 1, 2014, 58], "freeze set + gems vs lift set");
+        assert_eq!(summary(f, &a, &c), [18372, 249956, 3584, 177, 16, 26, 1, 444, 58], "freeze set + gems vs lift set");
     }
 
     /// Parity over every mechanic: the same lines as test.gd in the game (SKILL_PARITY,
@@ -173,27 +173,27 @@ mod tests {
     #[test]
     fn every_mechanic_as_the_game() {
         const SKILLS: &[(&str, [i64; 9])] = &[
-            ("none", [8008, 37998, 34482, 66, 60, 6, 12, 161, 168]),
-            ("drill", [15149, 66000, 104748, 86, 111, 9, 28, 327, 307]),
-            ("shield", [9492, 54716, 51804, 79, 75, 10, 18, 190, 199]),
-            ("quake", [8440, 62930, 42916, 85, 66, 13, 24, 179, 168]),
-            ("mirror", [3648, 10078, 10966, 30, 30, 28, 8, 72, 74]),
-            ("rush", [8008, 37998, 34362, 66, 60, 6, 12, 161, 168]),
-            ("hook", [9384, 50914, 49406, 76, 75, 8, 16, 191, 196]),
-            ("lift", [8802, 43642, 41792, 72, 68, 9, 12, 179, 184]),
-            ("freeze", [9816, 52586, 50240, 80, 75, 6, 15, 196, 207]),
-            ("bomb", [15648, 83466, 132296, 96, 124, 13, 39, 341, 326]),
+            ("none", [8008, 37998, 34466, 66, 60, 6, 12, 161, 168]),
+            ("drill", [14044, 58136, 91818, 81, 104, 7, 27, 307, 284]),
+            ("shield", [9492, 54716, 51810, 79, 75, 10, 18, 190, 199]),
+            ("quake", [8440, 62930, 42922, 85, 66, 13, 24, 179, 168]),
+            ("mirror", [3648, 10078, 10980, 30, 30, 28, 8, 72, 74]),
+            ("rush", [8008, 37998, 34326, 66, 60, 6, 12, 161, 168]),
+            ("hook", [9384, 50914, 49452, 76, 75, 8, 16, 191, 196]),
+            ("lift", [8802, 43642, 41820, 72, 68, 9, 12, 179, 184]),
+            ("freeze", [8951, 45280, 41996, 73, 68, 6, 12, 179, 188]),
+            ("bomb", [15648, 83466, 132574, 96, 124, 13, 39, 341, 326]),
         ];
         const PASSIVES: &[(&str, [i64; 9])] = &[
-            ("gunmetal", [15149, 83320, 104748, 86, 111, 9, 28, 327, 307]),
-            ("bastion", [6564, 24182, 25916, 52, 49, 3, 16, 136, 136]),
-            ("magma", [8440, 63048, 42916, 85, 66, 13, 24, 179, 168]),
-            ("reflection", [3648, 10078, 10966, 30, 30, 28, 8, 72, 74]),
-            ("redline", [8008, 37998, 34320, 66, 60, 6, 12, 161, 168]),
-            ("vine", [9846, 51992, 51704, 78, 77, 7, 16, 200, 204]),
-            ("arcane", [5751, 18136, 27140, 43, 51, 17, 19, 116, 118]),
-            ("frostbite", [9816, 52586, 50240, 80, 75, 6, 15, 196, 207]),
-            ("nova", [15232, 63100, 98678, 84, 110, 8, 23, 338, 308]),
+            ("gunmetal", [14044, 72726, 91818, 81, 104, 7, 27, 307, 284]),
+            ("bastion", [6564, 24182, 25952, 52, 49, 3, 16, 136, 136]),
+            ("magma", [8440, 63048, 42922, 85, 66, 13, 24, 179, 168]),
+            ("reflection", [3648, 10078, 10980, 30, 30, 28, 8, 72, 74]),
+            ("redline", [8008, 37998, 34284, 66, 60, 6, 12, 161, 168]),
+            ("vine", [9846, 51992, 51736, 78, 77, 7, 16, 200, 204]),
+            ("arcane", [5751, 18136, 27164, 43, 51, 17, 19, 116, 118]),
+            ("frostbite", [8951, 45306, 41996, 73, 68, 6, 12, 179, 188]),
+            ("nova", [15232, 63100, 98560, 84, 110, 8, 23, 338, 308]),
         ];
         fn play(skill: Option<Skill>, passive: Option<Passive>) -> [i64; 9] {
             let mut a = Board::new(11);
@@ -218,8 +218,8 @@ mod tests {
             let got = play(skin.skill(), Some(passive));
             assert_eq!(Some(got), line(PASSIVES, passive.name()), "{} gems", passive.name());
             // As test.gd's SAME_AS_SET: Reflection needs a 3-line clear, and the Mirror match
-            // ends before one; Frostbite's pauses fall inside the Freeze set's own longer ones.
-            if !matches!(passive, Passive::Reflection | Passive::Frostbite) {
+            // ends before one.
+            if passive != Passive::Reflection {
                 assert_ne!(Some(got), line(SKILLS, &skin.skill), "{} changes the match", passive.name());
             }
         }
@@ -382,6 +382,50 @@ mod tests {
         assert_eq!(k.lines, 1);
         assert_eq!(k.fired, vec![(Skill::Freeze, 1.0)]);
         assert!(k.outbox.is_empty() && k.held == tuning().freeze_secs, "Freeze holds its own piece");
+    }
+
+    /// Freeze fires once a lock, however many Freeze pieces go: freeze_secs for every W
+    /// blocks the lock's chain destroyed, Bomb's blast included. As test.gd checks it.
+    #[test]
+    fn freeze_fires_once_a_lock_by_blocks_destroyed() {
+        // Two locked pieces on the bottom row right of a gap, then a Freeze 3-line fills it.
+        let board = |right: usize, legacy: bool| {
+            let mut b = Board::new(1);
+            b.legacy = legacy;
+            for x in 3..W {
+                let (id, shape) = if x < 6 { (100, 7) } else { (101, right) };
+                b.grid[(H - 1) * W + x] = shape as i32 + 1 + board::OWNER * id;
+                if !b.alive.contains(&(id, shape)) {
+                    b.alive.push((id, shape));
+                }
+            }
+            b.typ = 7;
+            b.cells = board::shape_cells(7);
+            b.px = 0;
+            b.py = 0;
+            b
+        };
+        let mut three = board(7, false);
+        three.hard_drop();
+        assert_eq!(three.fired, vec![(Skill::Freeze, 1.0)], "three Freeze pieces: one freeze");
+        assert_eq!(three.held, tuning().freeze_secs, "9 blocks: one row's worth");
+        let mut chain = board(8, false); // the right one is a Bomb piece
+        chain.grid[(H - 3) * W + 4] = GARBAGE; // two junk blocks above, in the blast
+        chain.grid[(H - 2) * W + 4] = GARBAGE;
+        chain.hard_drop();
+        assert_eq!(chain.fired, vec![(Skill::Bomb, 1.0), (Skill::Freeze, 1.0)]);
+        assert!(chain.grid.iter().all(|&v| v == 0));
+        assert_eq!(chain.held, tuning().freeze_secs * (11.0 / W as f64), "11 blocks destroyed");
+        let mut old = board(7, true);
+        old.hard_drop();
+        assert_eq!(old.outbox, vec![Effect::Freeze(LEGACY_FREEZE_SECS); 3], "an older game: one freeze a piece");
+        assert_eq!(old.held, 0.0);
+        let mut run = Board::new(1);
+        run.fire(Skill::Freeze, 1.0);
+        run.fire(Skill::Freeze, 0.5);
+        assert_eq!(run.held, tuning().freeze_secs, "onto a running freeze, a shorter one changes nothing");
+        run.fire(Skill::Freeze, 2.0);
+        assert_eq!(run.held, tuning().freeze_secs * 2.0, "a longer one replaces it");
     }
 
     #[test]
