@@ -1,0 +1,70 @@
+# Words no display name may contain (names.rs), one per line, any case. A word is looked
+# for anywhere in the name with spaces, _ and - left out, so keep words long enough not to
+# hit ordinary names ("ass" would block "Classic"). Latin words also catch digits used as
+# letters (sh1t). Cyrillic words are checked in Cyrillic names only.
+
+# Pretending to be the game or its staff
+admin
+moderator
+discopok
+coliseum
+official
+support
+
+# English
+fuck
+shit
+cunt
+bitch
+whore
+slut
+nigg
+nigr
+faggot
+retard
+penis
+vagina
+pussy
+porn
+hitler
+kkk
+
+# Russian, in Latin letters
+cyka
+blyat
+blyad
+pizd
+pidor
+pidar
+mudak
+zalup
+gandon
+huesos
+eblan
+
+# Russian
+хуй
+хуе
+хуё
+хуя
+пизд
+ебат
+ебан
+ебал
+ебл
+ёбан
+бляд
+блят
+сука
+суки
+мудак
+мудил
+пидор
+пидар
+залуп
+гандон
+шлюх
+нацист
+гитлер
+админ
+модератор

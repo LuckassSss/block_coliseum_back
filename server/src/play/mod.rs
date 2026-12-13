@@ -379,9 +379,9 @@ pub fn router(db: PgPool, lobby: Arc<Lobby>) -> Router {
 /// Checks the session before the upgrade: a signed-out player gets a plain 401.
 async fn upgrade(State(app): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     match crate::api::session_player(&app.db, &headers).await {
-        Ok((id, login)) => ws
+        Ok((id, name)) => ws
             .max_message_size(16 * 1024)
-            .on_upgrade(move |socket| connection(socket, app.lobby, app.db, id, login))
+            .on_upgrade(move |socket| connection(socket, app.lobby, app.db, id, name))
             .into_response(),
         Err(e) => e.into_response(),
     }
@@ -405,7 +405,8 @@ async fn send_numbered(socket: &mut WebSocket, seq: u64, m: &ServerMsg) -> bool 
 }
 
 /// One player's connection: reads their messages into the room, writes the room's to them.
-async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uuid, login: String) {
+/// `name` is the player's display name (what the opponent sees), never the login.
+async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uuid, name: String) {
     let (_connected, mut taken_over) = lobby.connect(id);
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(QUEUE);
     let mut to_room: Option<mpsc::Sender<(u64, ClientMsg)>> = None;
@@ -466,7 +467,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                         let db = db.clone();
                         let record: Recorder = Box::new(move |r| Box::pin(crate::progress::routes::record_online_match(db, id, r)));
                         lobby.join(Seat {
-                            name: login.clone(),
+                            name: name.clone(),
                             deck_data: deck,
                             deck: checked,
                             protocol,

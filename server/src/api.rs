@@ -5,12 +5,17 @@
 //! POST   /v1/account/login     {login, password} -> 200 Session | 404 no_account | 401 wrong_password
 //! POST   /v1/account/logout    Bearer token -> 204 (ends this session)
 //! DELETE /v1/account           Bearer token -> 204 (deletes the account and all its sessions)
+//! GET    /v1/account           Bearer token -> Account
+//! PUT    /v1/account/name      {name} -> Account | 400 invalid | 409 name_taken | 429 rename_too_soon
 //! GET    /v1/match/ws          Bearer token -> WebSocket for online 1 vs 1 (play/protocol.rs)
 //! /v1/profile, /v1/quests/..., /v1/missions/claim, /v1/shop/buy, /v1/deck: game progress
 //!                              of the signed-in player (progress/routes.rs)
 //!
-//! Session: {token, login, expires_at (unix seconds)}. The token is sent back as
+//! Session: {token, login, name, expires_at (unix seconds)}. The token is sent back as
 //! `Authorization: Bearer <token>`; the database keeps only its SHA-256 hash.
+//! Account: {login, name, rename_at (unix seconds; 0 = the name can be changed now)}.
+//! `name` is the display name (names.rs), the only name other players see. A new account
+//! gets "Player 123456"; the player changes it once every 30 days, the first change free.
 //!
 //! Sign-in and register are limited per client address: LOGIN_PER_MIN (default 10) and
 //! REGISTER_PER_HOUR (default 5) from the environment, 0 for no limit. Over it: 429
@@ -31,7 +36,7 @@ use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, FromRequestParts, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use rand::RngCore;
@@ -41,6 +46,8 @@ use sqlx::PgPool;
 use tokio::{sync::Semaphore, time::Instant};
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
+
+use crate::names;
 
 pub const MIN_PASSWORD: usize = 8; // characters
 pub const MAX_PASSWORD: usize = 72; // bytes: bcrypt ignores anything after the 72nd byte
@@ -55,7 +62,8 @@ pub fn router(db: PgPool, lobby: std::sync::Arc<crate::play::Lobby>) -> Router {
         .route("/v1/account/register", post(register))
         .route("/v1/account/login", post(login))
         .route("/v1/account/logout", post(logout))
-        .route("/v1/account", delete(delete_account))
+        .route("/v1/account", delete(delete_account).get(account))
+        .route("/v1/account/name", put(rename))
         .with_state(db.clone())
         .merge(crate::progress::routes::router(db.clone()))
         .merge(crate::play::router(db, lobby))
@@ -74,7 +82,20 @@ struct Credentials {
 struct Session {
     token: String,
     login: String,
+    name: String,
     expires_at: i64,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Account {
+    login: String,
+    name: String,
+    rename_at: i64,
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    name: String,
 }
 
 async fn health(State(db): State<PgPool>) -> Result<&'static str, ApiError> {
@@ -97,23 +118,39 @@ async fn register(
     let c = credentials(body)?;
     let hash = blocking(move || bcrypt::hash(c.password, BCRYPT_COST)).await??;
     let id = Uuid::new_v4();
-    // The profile row too, so progress requests find it (one statement: both or neither).
-    let added = sqlx::query(
-        "WITH p AS (INSERT INTO players (id, login, password_hash) VALUES ($1, $2, $3)
-                    ON CONFLICT (login) DO NOTHING RETURNING id)
-         INSERT INTO profiles (player_id) SELECT id FROM p",
-    )
-    .bind(id)
-    .bind(&c.login)
-    .bind(hash)
-    .execute(&db)
-    .await?
-    .rows_affected();
-    if added == 0 {
-        return Err(ApiError::new(StatusCode::CONFLICT, "login_taken", "This login is already taken"));
-    }
+    // A generated name: another number when it's taken (rare: 900 000 of them).
+    let mut tries = 0;
+    let name = loop {
+        let name = names::generated();
+        // The profile row too, so progress requests find it (one statement: both or neither).
+        let added = sqlx::query(
+            "WITH p AS (INSERT INTO players (id, login, password_hash, name, name_key) VALUES ($1, $2, $3, $4, $5)
+                        ON CONFLICT (login) DO NOTHING RETURNING id)
+             INSERT INTO profiles (player_id) SELECT id FROM p",
+        )
+        .bind(id)
+        .bind(&c.login)
+        .bind(&hash)
+        .bind(&name)
+        .bind(names::key(&name))
+        .execute(&db)
+        .await;
+        match added {
+            Ok(done) if done.rows_affected() == 0 => {
+                return Err(ApiError::new(StatusCode::CONFLICT, "login_taken", "This login is already taken"));
+            }
+            Ok(_) => break name,
+            Err(e) if name_clash(&e) && tries < 10 => tries += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     tracing::info!("account created");
-    Ok((StatusCode::CREATED, Json(start_session(&db, id, c.login).await?)))
+    Ok((StatusCode::CREATED, Json(start_session(&db, id, c.login, name).await?)))
+}
+
+/// The error is the display name's unique index: someone has that name (or one that looks like it).
+fn name_clash(e: &sqlx::Error) -> bool {
+    e.as_database_error().and_then(|d| d.constraint()) == Some("players_name_key")
 }
 
 async fn login(
@@ -129,12 +166,12 @@ async fn login(
         ));
     }
     let c = credentials(body)?;
-    let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM players WHERE login = $1")
+    let row: Option<(Uuid, String, String)> =
+        sqlx::query_as("SELECT id, password_hash, name FROM players WHERE login = $1")
             .bind(&c.login)
             .fetch_optional(&db)
             .await?;
-    let Some((id, hash)) = row else {
+    let Some((id, hash, name)) = row else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "no_account",
@@ -145,7 +182,79 @@ async fn login(
     if !blocking(move || bcrypt::verify(password, &hash).unwrap_or(false)).await? {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong_password", "Wrong login or password"));
     }
-    Ok(Json(start_session(&db, id, c.login).await?))
+    Ok(Json(start_session(&db, id, c.login, name).await?))
+}
+
+/// When the name can be changed again: 0 = now (never changed, or long enough ago).
+const RENAME_AT: &str = "COALESCE(floor(extract(epoch FROM renamed_at + make_interval(days => $2)))::bigint, 0)";
+
+async fn account(State(db): State<PgPool>, headers: HeaderMap) -> Result<Json<Account>, ApiError> {
+    let id = signed_in_player(&db, &headers).await?;
+    Ok(Json(account_of(&db, id).await?))
+}
+
+async fn account_of(db: &PgPool, id: Uuid) -> Result<Account, ApiError> {
+    let a: Account = sqlx::query_as(&format!("SELECT login, name, {RENAME_AT} AS rename_at FROM players WHERE id = $1"))
+        .bind(id)
+        .bind(names::RENAME_DAYS)
+        .fetch_one(db)
+        .await?;
+    Ok(Account { rename_at: future(a.rename_at), ..a })
+}
+
+async fn rename(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+    body: Result<Json<NewName>, JsonRejection>,
+) -> Result<Json<Account>, ApiError> {
+    let id = signed_in_player(&db, &headers).await?;
+    let Json(new) = body.map_err(|_| ApiError::invalid("Send the name as JSON"))?;
+    let name = names::clean(&new.name).map_err(ApiError::invalid)?;
+    let now = account_of(&db, id).await?;
+    if name == now.name {
+        return Ok(Json(now)); // nothing to change; the clock doesn't start
+    }
+    if now.rename_at > 0 {
+        return Err(too_soon(now.rename_at));
+    }
+    // The WHERE checks the time again, so two changes sent at once can't both pass.
+    let changed: Result<Option<Account>, _> = sqlx::query_as(&format!(
+        "UPDATE players SET name = $3, name_key = $4, renamed_at = now()
+         WHERE id = $1 AND (renamed_at IS NULL OR renamed_at <= now() - make_interval(days => $2))
+         RETURNING login, name, {RENAME_AT} AS rename_at"
+    ))
+    .bind(id)
+    .bind(names::RENAME_DAYS)
+    .bind(&name)
+    .bind(names::key(&name))
+    .fetch_optional(&db)
+    .await;
+    match changed {
+        Ok(Some(a)) => {
+            tracing::info!("display name changed");
+            Ok(Json(a))
+        }
+        Ok(None) => Err(too_soon(unix_now() + 1)),
+        Err(e) if name_clash(&e) => {
+            Err(ApiError::new(StatusCode::CONFLICT, "name_taken", "This name is taken. Try another"))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn too_soon(at: i64) -> ApiError {
+    let days = ((at - unix_now()) as f64 / 86_400.0).ceil().max(1.0) as i64;
+    let when = if days == 1 { "tomorrow".to_string() } else { format!("in {days} days") };
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rename_too_soon", format!("You can change your name again {when}"))
+}
+
+/// A time that has passed counts as now (0).
+fn future(at: i64) -> i64 {
+    if at > unix_now() { at } else { 0 }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 async fn logout(State(db): State<PgPool>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
@@ -209,7 +318,7 @@ fn check_form(login: &str, password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn start_session(db: &PgPool, player: Uuid, login: String) -> Result<Session, ApiError> {
+async fn start_session(db: &PgPool, player: Uuid, login: String, name: String) -> Result<Session, ApiError> {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
@@ -223,7 +332,7 @@ async fn start_session(db: &PgPool, player: Uuid, login: String) -> Result<Sessi
     .bind(SESSION_DAYS)
     .fetch_one(db)
     .await?;
-    Ok(Session { token, login, expires_at })
+    Ok(Session { token, login, name, expires_at })
 }
 
 pub(crate) async fn signed_in_player(db: &PgPool, headers: &HeaderMap) -> Result<Uuid, ApiError> {
@@ -236,12 +345,12 @@ pub(crate) async fn signed_in_player(db: &PgPool, headers: &HeaderMap) -> Result
         .ok_or_else(expired)
 }
 
-/// The signed-in player's id and login, for the match WebSocket.
+/// The signed-in player's id and display name, for the match WebSocket.
 pub async fn session_player(db: &PgPool, headers: &HeaderMap) -> Result<(Uuid, String), ApiError> {
     let expired = || ApiError::new(StatusCode::UNAUTHORIZED, "signed_out", "Please sign in again");
     let token = bearer(headers).ok_or_else(expired)?;
     sqlx::query_as(
-        "SELECT p.id, p.login FROM sessions s JOIN players p ON p.id = s.player_id
+        "SELECT p.id, p.name FROM sessions s JOIN players p ON p.id = s.player_id
          WHERE s.token_hash = $1 AND s.expires_at > now()",
     )
     .bind(token_hash(token))

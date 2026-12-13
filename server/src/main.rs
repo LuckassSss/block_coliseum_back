@@ -6,6 +6,7 @@
 //! `block_server healthcheck` asks the running server whether it is healthy (for Docker).
 
 mod api;
+mod names;
 mod play;
 mod progress;
 mod sim;
