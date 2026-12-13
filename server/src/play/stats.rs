@@ -14,8 +14,6 @@ use super::protocol::EndReason;
 pub struct Stats {
     // Open now.
     pub connections: AtomicI64,
-    /// Seats waiting for their bot (the PvP waiting seat is counted by the Lobby).
-    pub waiting_for_bot: AtomicI64,
     bot_rooms: AtomicI64,
     pvp_rooms: AtomicI64,
     // Since the last line.
@@ -92,13 +90,14 @@ impl Stats {
     }
 
     /// Reads what's open now and takes the last minute's counts (they start again at 0).
-    pub fn take(&self, pvp_waiting: bool) -> Snapshot {
+    /// `queued`: players in the queue now (the Lobby counts them).
+    pub fn take(&self, queued: i64) -> Snapshot {
         let take = |a: &AtomicU64| a.swap(0, Relaxed);
         let waits = take(&self.waits);
         let waited_ms = take(&self.waited_ms);
         Snapshot {
             connections: self.connections.load(Relaxed),
-            queued: self.waiting_for_bot.load(Relaxed) + pvp_waiting as i64,
+            queued,
             bot_rooms: self.bot_rooms.load(Relaxed),
             pvp_rooms: self.pvp_rooms.load(Relaxed),
             started: take(&self.started),
@@ -180,7 +179,7 @@ mod tests {
     #[test]
     fn counts_and_starts_again() {
         let stats = Arc::new(Stats::default());
-        assert!(stats.take(false).idle());
+        assert!(stats.take(0).idle());
         let bot = Playing::new(stats.clone(), true);
         let pvp = Playing::new(stats.clone(), false);
         assert_eq!(stats.playing(), 2);
@@ -190,14 +189,14 @@ mod tests {
         stats.waited(Duration::from_millis(1500));
         stats.waited(Duration::from_millis(500));
         stats.silent.fetch_add(1, Relaxed);
-        let s = stats.take(true);
+        let s = stats.take(1);
         assert_eq!((s.queued, s.bot_rooms, s.pvp_rooms, s.started), (1, 0, 1, 2));
         assert_eq!(s.ended, [1, 0, 0, 1]);
         assert_eq!((s.wait_s, s.refused, s.shadow, s.closed), (1.0, 3, [1, 2], [1, 0, 0]));
-        let s = stats.take(false);
+        let s = stats.take(0);
         assert_eq!((s.started, s.ended, s.refused, s.pvp_rooms), (0, [0; 4], 0, 1), "counts start again, open rooms stay");
         assert!(!s.idle());
         drop(pvp);
-        assert!(stats.take(false).idle());
+        assert!(stats.take(0).idle());
     }
 }

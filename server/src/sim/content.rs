@@ -76,6 +76,15 @@ pub struct Trophies {
     pub win: i64,
     pub loss: i64,
     pub draw: i64,
+    /// The bot's stage by the player's trophies, rising from 0.
+    pub bots: Vec<BotStage>,
+}
+
+/// From `at` trophies on, the bot plays like campaign stage `stage`.
+#[derive(Debug, Deserialize)]
+pub struct BotStage {
+    pub at: i64,
+    pub stage: u32,
 }
 
 impl Trophies {
@@ -87,6 +96,11 @@ impl Trophies {
             super::Outcome::Draw => self.draw,
         };
         (old + add).max(0)
+    }
+
+    /// The campaign stage the bot plays like against a player with `trophies`.
+    pub fn bot_stage(&self, trophies: i64) -> u32 {
+        self.bots.iter().take_while(|b| b.at <= trophies).last().map_or(1, |b| b.stage)
     }
 }
 
@@ -289,6 +303,13 @@ impl Content {
         if t.win < 0 || t.loss > 0 || t.win < t.draw || t.draw < t.loss {
             return Err(format!("trophies: win {}, draw {}, loss {} (win >= draw >= loss, win >= 0 >= loss)", t.win, t.draw, t.loss));
         }
+        let bots = &t.bots;
+        if bots.first().map(|b| b.at) != Some(0)
+            || bots.windows(2).any(|w| w[0].at >= w[1].at)
+            || bots.iter().any(|b| b.stage < 1 || b.stage as usize > self.stages.count)
+        {
+            return Err("trophies.bots: from 0 trophies, rising, stages 1..count".into());
+        }
         if self.skin(&self.default_board).map(|s| s.kind) != Some(Kind::Board) {
             return Err(format!("default board {}", self.default_board));
         }
@@ -379,6 +400,13 @@ mod tests {
         let t = &content().trophies;
         assert_eq!((t.after(0, Win), t.after(100, Loss), t.after(100, Draw)), (30, 80, 100));
         assert_eq!((t.after(0, Loss), t.after(5, Loss), t.after(20, Loss)), (0, 0, 0), "floor 0");
+    }
+
+    #[test]
+    fn the_bot_follows_trophies() {
+        let t = &content().trophies;
+        let stages: Vec<u32> = [0, 99, 100, 299, 300, 599, 600, 5000].iter().map(|&n| t.bot_stage(n)).collect();
+        assert_eq!(stages, [5, 5, 10, 10, 20, 20, 30, 30]);
     }
 
     /// A few numbers checked against the game's rules (Campaign.reward, REPLAY_SHARE,

@@ -629,6 +629,24 @@
     "freeze"
   ],
   "trophies": {
+    "bots": [
+      {
+        "at": 0,
+        "stage": 5
+      },
+      {
+        "at": 100,
+        "stage": 10
+      },
+      {
+        "at": 300,
+        "stage": 20
+      },
+      {
+        "at": 600,
+        "stage": 30
+      }
+    ],
     "draw": 0,
     "loss": -20,
     "win": 30

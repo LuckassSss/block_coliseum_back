@@ -411,6 +411,18 @@ async fn import(
     Ok(Json(v))
 }
 
+/// The player's trophies, read when they join the queue; 0 without a profile, or when the
+/// database failed (logged): they still get a match.
+pub async fn trophies(db: &PgPool, player: Uuid) -> i64 {
+    match sqlx::query_as::<_, (i32,)>("SELECT trophies FROM profiles WHERE player_id = $1").bind(player).fetch_optional(db).await {
+        Ok(row) => row.map_or(0, |(t,)| t as i64),
+        Err(e) => {
+            tracing::warn!("reading trophies for matchmaking failed: {e}");
+            0
+        }
+    }
+}
+
 /// Saves a finished online match for the player: it counts for the main quest "Play an
 /// online match" (any result) and changes their trophies (content.trophies, never below 0).
 /// The match was played on the server, so no report is needed; online matches pay nothing.

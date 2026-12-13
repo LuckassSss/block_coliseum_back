@@ -207,23 +207,30 @@ fn listen(tx: FromPlayers, i: usize, connection: u32, mut inbox: Inbox) {
     });
 }
 
-/// Starts a match between `a` and `b`, or a bot when `b` is None.
-pub fn start(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
+/// Who plays the second seat.
+pub enum Opponent {
+    Player(Seat),
+    /// The server's bot, playing like this campaign stage (1..50).
+    Bot(u32),
+}
+
+/// Starts a match between `a` and `b`.
+pub fn start(cfg: Config, rooms: Rooms, a: Seat, b: Opponent) {
     tokio::spawn(run(cfg, rooms, a, b));
 }
 
-async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
+async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Opponent) {
     let room_id = Uuid::new_v4().to_string();
     let seed = rand::random::<u64>() >> 1; // under 2^63, so the game's signed ints hold it as is
     let (tx, mut rx) = mpsc::channel(256);
     let (control_tx, mut control) = mpsc::channel::<Control>(8);
     rooms.map.lock().unwrap().insert(room_id.clone(), control_tx);
-    let playing = Playing::new(rooms.stats.clone(), b.is_none());
+    let playing = Playing::new(rooms.stats.clone(), matches!(b, Opponent::Bot(_)));
 
     let mut sides = Vec::new();
-    for (i, seat) in [Some(a), b].into_iter().enumerate() {
+    for (i, seat) in [Opponent::Player(a), b].into_iter().enumerate() {
         match seat {
-            Some(seat) => {
+            Opponent::Player(seat) => {
                 listen(tx.clone(), i, 0, seat.inbox);
                 let mut side = Side::new(
                     PlayerInfo { name: seat.name, is_bot: false, deck: seat.deck_data },
@@ -240,20 +247,20 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Option<Seat>) {
                 }
                 sides.push(side);
             }
-            None => {
+            Opponent::Bot(stage) => {
                 let deck = Deck::bot();
                 let mut board = Board::new(seed);
                 board.set_loadout(deck.skills, deck.passives);
                 board.passives = cfg.gem_passives;
                 sides.push(Side::new(
                     PlayerInfo {
-                        name: format!("Stage {} Bot", cfg.bot_stage),
+                        name: format!("Stage {stage} Bot"),
                         is_bot: true,
                         deck: super::protocol::DeckData { version: 1, skins: deck.looks },
                     },
                     Driver::Bot(Box::new(Robot {
                         board,
-                        bot: Bot::for_stage(cfg.bot_stage, rand::random()),
+                        bot: Bot::for_stage(stage, rand::random()),
                         shown: (-1, false, -1, -1),
                     })),
                 ));
@@ -622,6 +629,7 @@ mod tests {
             deck_data: DeckData { version: 1, skins: deck.looks.clone() },
             deck,
             protocol,
+            trophies: 0,
             out: out_tx,
             inbox: in_rx,
             record: None,
@@ -653,7 +661,7 @@ mod tests {
     }
 
     fn fast() -> Config {
-        Config { speed: 8.0, bot_delay: Duration::from_millis(10), start_in: 0.0, ..Config::default() }
+        Config { speed: 8.0, bot_fill: Duration::ZERO, start_in: 0.0, ..Config::default() }
     }
 
     /// Reads messages until match_end, returning it and how many opponent boards came.
@@ -693,6 +701,97 @@ mod tests {
         assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Loss, reason: EndReason::Score, your_score: 0, .. }));
     }
 
+    /// A protocol 2 seat with these trophies.
+    fn ranked(name: &str, trophies: i64) -> (Seat, mpsc::Sender<ClientMsg>, mpsc::Receiver<ServerMsg>) {
+        let (mut s, to_room, rx) = seat(name);
+        s.trophies = trophies;
+        (s, to_room, rx)
+    }
+
+    /// The opponent's name from match_start, and when it came.
+    async fn opponent(rx: &mut mpsc::Receiver<ServerMsg>) -> (String, Instant) {
+        loop {
+            match rx.recv().await {
+                Some(ServerMsg::Queued { .. }) => {}
+                Some(ServerMsg::MatchStart { opponent, .. }) => return (opponent.name, Instant::now()),
+                m => panic!("expected match_start, got {m:?}"),
+            }
+        }
+    }
+
+    /// The closest trophies pair first; who is left gets a bot of their trophies' stage
+    /// after bot_fill.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_pairs_the_closest_trophies() {
+        let lobby = Lobby::new(Config { bot_fill: Duration::from_secs(8), ..fast() });
+        let t0 = Instant::now();
+        let (a, _a_in, mut ann) = ranked("ann", 100);
+        let (b, _b_in, mut bob) = ranked("bob", 250);
+        let (c, _c_in, mut cat) = ranked("cat", 290);
+        lobby.join(a);
+        lobby.join(b);
+        lobby.join(c);
+        let (bob_met, at) = opponent(&mut bob).await;
+        assert_eq!((bob_met.as_str(), opponent(&mut cat).await.0.as_str()), ("cat", "bob"), "40 apart, not 150 or 190");
+        assert!(at - t0 < Duration::from_millis(100), "at once: {:?}", at - t0);
+        assert_eq!(lobby.queued(), 1, "ann waits");
+        let (ann_met, at) = opponent(&mut ann).await;
+        assert_eq!(ann_met, "Stage 10 Bot", "100 trophies");
+        assert!(at - t0 >= Duration::from_secs(8) && at - t0 < Duration::from_millis(8600), "after bot_fill: {:?}", at - t0);
+        let s = lobby.rooms.stats.take(lobby.queued());
+        assert_eq!((s.queued, s.started, s.bot_rooms, s.pvp_rooms), (0, 2, 1, 1));
+        assert!((2.6..2.9).contains(&s.wait_s), "(0 + 0 + 8) / 3: {}", s.wait_s);
+        assert!(!lobby.queue.lock().unwrap().matching, "the matchmaker stops when nobody waits");
+    }
+
+    /// Players far apart pair once the window has widened enough: 200 + 25 a second.
+    #[tokio::test(start_paused = true)]
+    async fn far_trophies_pair_once_the_window_is_wide_enough() {
+        let lobby = Lobby::new(Config { bots: false, ..fast() });
+        let t0 = Instant::now();
+        let (a, _a_in, mut ann) = ranked("ann", 0);
+        let (b, _b_in, mut bob) = ranked("bob", 500);
+        lobby.join(a);
+        lobby.join(b);
+        let (met, at) = opponent(&mut ann).await;
+        assert_eq!((met.as_str(), opponent(&mut bob).await.0.as_str()), ("bob", "ann"));
+        assert!(at - t0 >= Duration::from_secs(12) && at - t0 < Duration::from_millis(12600), "500 apart: 12 s, {:?}", at - t0);
+    }
+
+    /// With bot_fill 0 a bot comes at once, but a waiting player still comes first; the
+    /// bot's stage follows trophies.
+    #[tokio::test(start_paused = true)]
+    async fn bots_follow_trophies_but_players_come_first() {
+        let lobby = Lobby::new(fast());
+        let (a, _a_in, mut ann) = ranked("ann", 0);
+        let (b, _b_in, bob) = ranked("bob", 0);
+        lobby.join(a);
+        lobby.join(b);
+        assert_eq!(opponent(&mut ann).await.0, "bob");
+        for (trophies, bot) in [(0, "Stage 5 Bot"), (350, "Stage 20 Bot"), (650, "Stage 30 Bot")] {
+            let (s, _in, mut rx) = ranked("cat", trophies);
+            lobby.join(s);
+            assert_eq!(opponent(&mut rx).await.0, bot, "{trophies} trophies");
+        }
+        drop(bob);
+    }
+
+    /// A player whose connection closed while waiting is skipped.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_skips_closed_connections() {
+        let lobby = Lobby::new(Config { bots: false, ..fast() });
+        let (gone, _gone_in, gone_rx) = raw_seat("ann", 3);
+        lobby.join(gone);
+        drop(gone_rx);
+        assert_eq!(lobby.queued(), 0);
+        let (b, _b_in, mut bob) = ranked("bob", 0);
+        let (c, _c_in, mut cat) = ranked("cat", 0);
+        lobby.join(b);
+        lobby.join(c);
+        assert_eq!((opponent(&mut bob).await.0.as_str(), opponent(&mut cat).await.0.as_str()), ("cat", "bob"));
+        assert!(lobby.queue.lock().unwrap().seats.is_empty());
+    }
+
     /// A board with one block more than an empty one, and this score.
     fn one_lock(score: i64) -> BoardState {
         let mut grid = vec![0u8; 162];
@@ -703,7 +802,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_impossible_score_doesnt_count() {
         let (s, to_room, mut rx) = seat("ann");
-        start(Config { max_secs: 60.0, ..fast() }, Rooms::default(), s, None);
+        start(Config { max_secs: 60.0, ..fast() }, Rooms::default(), s, Opponent::Bot(10));
         let state = BoardState { lines: 99, ..one_lock(1_000_000) };
         to_room.send(ClientMsg::PieceLocked(state)).await.unwrap();
         let (end, _, skills) = until_end(&mut rx).await;
@@ -719,7 +818,7 @@ mod tests {
     async fn a_real_game_keeps_its_score() {
         let cfg = Config { max_secs: 90.0, ..fast() };
         let (s, to_room, mut rx) = seat("ann");
-        start(cfg.clone(), Rooms::default(), s, None);
+        start(cfg.clone(), Rooms::default(), s, Opponent::Bot(10));
         let Some(ServerMsg::MatchStart { seed, .. }) = rx.recv().await else { panic!("match_start") };
         let mut board = Board::new(seed.parse().unwrap());
         board.passives = false;
@@ -800,7 +899,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn leaving_is_a_loss() {
         let (s, to_room, mut rx) = seat("ann");
-        start(fast(), Rooms::default(), s, None);
+        start(fast(), Rooms::default(), s, Opponent::Bot(10));
         to_room.send(ClientMsg::Leave).await.unwrap();
         let (end, _, _) = until_end(&mut rx).await;
         assert!(matches!(end, ServerMsg::MatchEnd { result: Outcome::Loss, reason: EndReason::Disconnect, .. }));
@@ -819,12 +918,13 @@ mod tests {
             })
         };
         let lobby = Lobby::new(Config { bots: false, ..fast() });
-        let (mut a, to_a, rx_a) = seat("ann");
+        let (mut a, to_a, mut rx_a) = seat("ann");
         let (mut b, _to_b, mut rx_b) = seat("bob");
         a.record = Some(recorder("ann"));
         b.record = Some(recorder("bob"));
         lobby.join(a);
         lobby.join(b);
+        assert_eq!(opponent(&mut rx_a).await.0, "bob");
         drop(to_a); // ann closed the game mid-match
         drop(rx_a);
         let (end, _, _) = until_end(&mut rx_b).await;
@@ -897,7 +997,7 @@ mod tests {
     async fn the_clock_starts_after_the_countdown() {
         let cfg = Config { start_in: 3.0, max_secs: 10.0, speed: 1.0, ..fast() };
         let (s, _to_room, mut rx) = seat("ann");
-        start(cfg, Rooms::default(), s, None);
+        start(cfg, Rooms::default(), s, Opponent::Bot(10));
         assert!(matches!(rx.recv().await, Some(ServerMsg::MatchStart { .. })));
         let t0 = tokio::time::Instant::now();
         let mut first_board = None;
@@ -1108,9 +1208,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_protocol_4_game_is_replayed() {
         for cheat in [false, true] {
-            let cfg = Config { max_secs: 120.0, bot_stage: 50, ..fast() }; // a bot that sends junk
+            let cfg = Config { max_secs: 120.0, ..fast() };
             let (s, to_room, mut rx) = raw_seat("ann", 4);
-            start(cfg.clone(), Rooms::default(), s, None);
+            start(cfg.clone(), Rooms::default(), s, Opponent::Bot(50)); // a bot that sends junk
             let Some((_, ServerMsg::MatchStart { seed, room_id, .. })) = rx.recv().await else { panic!("match_start") };
             let mut board = Board::new(seed.parse().unwrap());
             board.passives = false;
@@ -1288,7 +1388,7 @@ mod tests {
         a.record = Some(recorder());
         b.record = Some(recorder());
         let t0 = Instant::now();
-        start(cfg, rooms.clone(), a, Some(b));
+        start(cfg, rooms.clone(), a, Opponent::Player(b));
         tokio::time::sleep(Duration::from_secs(3)).await;
         to_a.send(ClientMsg::Event(BoardEvent::Freeze { secs: 1.5 })).await.unwrap(); // no skill fired
         let mut freezes = 0;
@@ -1307,7 +1407,7 @@ mod tests {
         assert_eq!(saves.len(), 2);
         assert_eq!(saves[0], saves[1], "both saved at once");
         assert!(matches!(rx_a.recv().await, Some(ServerMsg::MatchStart { .. })));
-        let s = rooms.stats.take(false);
+        let s = rooms.stats.take(0);
         assert_eq!((s.ended, s.refused), ([0, 1, 0, 0], 1), "the freeze was refused after waiting");
     }
 
@@ -1319,7 +1419,7 @@ mod tests {
         let cfg = Config { max_secs: 120.0, ..fast() };
         let rooms = Rooms::default();
         let (s, to_room, mut rx) = raw_seat("ann", 3);
-        start(cfg.clone(), rooms.clone(), s, None);
+        start(cfg.clone(), rooms.clone(), s, Opponent::Bot(10));
         let seed = loop {
             if let Some((_, ServerMsg::MatchStart { seed, .. })) = rx.recv().await {
                 break seed;
@@ -1393,6 +1493,6 @@ mod tests {
         assert!(skipped > 5, "boards skipped: {skipped}");
         let ServerMsg::MatchEnd { your_score, .. } = end else { unreachable!() };
         assert!(your_score > 0);
-        assert_eq!(rooms.stats.take(false).refused, 0, "nothing held back");
+        assert_eq!(rooms.stats.take(0).refused, 0, "nothing held back");
     }
 }

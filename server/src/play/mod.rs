@@ -1,9 +1,15 @@
 //! Online 1 vs 1: the WebSocket at GET /v1/match/ws, the queue, and match rooms.
 //!
 //! A player connects with their session (`Authorization: Bearer <token>`, like the HTTP
-//! API) and sends join_queue with their deck. With ENABLE_BOT_MATCHMAKING on, a server
-//! bot takes the other seat after BOT_DELAY_MS; otherwise the next player to join does.
-//! One match per connection. See protocol.rs for messages.
+//! API) and sends join_queue with their deck. One match per connection. See protocol.rs for
+//! messages.
+//!
+//! The queue pairs players by trophies (read from their profile when they join): every
+//! MATCH_EVERY it pairs the closest ones whose trophies differ by at most PAIR_WINDOW, plus
+//! PAIR_WIDEN for every second the longer-waiting of the two has waited. With
+//! ENABLE_BOT_MATCHMAKING on, a player nobody paired with in BOT_FILL_SECS plays a server
+//! bot instead; its campaign stage follows their trophies (content.json trophies.bots).
+//! Seats whose connection is gone are dropped from the queue.
 //!
 //! One connection per account: a newer one takes over and the older one is closed (a loss
 //! if it was in a match). The server pings every PING_EVERY; a connection it hears nothing
@@ -16,9 +22,9 @@
 //! dropped, and a connection that keeps it up is closed with error `flood`.
 //!
 //! Settings, from the environment:
-//!   ENABLE_BOT_MATCHMAKING  true   play against a server bot (false: wait for a second player)
-//!   BOT_STAGE               10     the bot plays like this campaign stage (1..50)
-//!   BOT_DELAY_MS            1500   "searching" time before the bot joins
+//!   ENABLE_BOT_MATCHMAKING  true   a bot when no player is found (false: wait for a player)
+//!   BOT_FILL_SECS           8      seconds in the queue before a bot takes the other seat
+//!                                  (0: a bot at once, unless a player is waiting)
 //!   ONLINE_GEM_PASSIVES     false  gem skins' passives in online matches
 //!   MATCH_START_IN          3      seconds between match_start and play (the VS screen)
 //!   MATCH_MAX_SECS          600    game seconds before the higher score wins
@@ -66,7 +72,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::sim::Deck;
+use crate::sim::{content, Deck};
 use protocol::{ClientMsg, DeckData, ServerMsg, TrophyChange, OLDEST_PROTOCOL, PROTOCOL_VERSION};
 
 /// A message to a player's connection, with its seq (0: none).
@@ -81,6 +87,12 @@ pub type Recorder = Box<
         + Send,
 >;
 
+/// How often the queue looks for pairs (and for players a bot should take).
+const MATCH_EVERY: Duration = Duration::from_millis(500);
+/// Two players pair when their trophies differ by at most PAIR_WINDOW, plus PAIR_WIDEN for
+/// every second the longer-waiting of the two has waited.
+const PAIR_WINDOW: f64 = 200.0;
+const PAIR_WIDEN: f64 = 25.0;
 /// Messages a slow connection may have waiting before it counts as gone.
 const QUEUE: usize = 256;
 /// How often the server pings each connection (the game answers by itself).
@@ -142,9 +154,10 @@ impl Bucket {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// A bot when no player is found.
     pub bots: bool,
-    pub bot_stage: u32,
-    pub bot_delay: Duration,
+    /// Time in the queue before the bot comes.
+    pub bot_fill: Duration,
     pub gem_passives: bool,
     /// Real seconds from match_start until play begins: both games show the VS screen.
     pub start_in: f64,
@@ -159,8 +172,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             bots: true,
-            bot_stage: 10,
-            bot_delay: Duration::from_millis(1500),
+            bot_fill: Duration::from_secs(8),
             gem_passives: false,
             start_in: 3.0,
             max_secs: 600.0,
@@ -184,8 +196,10 @@ impl Config {
         let d = Config::default();
         Config {
             bots: var("ENABLE_BOT_MATCHMAKING").unwrap_or(d.bots),
-            bot_stage: var::<u32>("BOT_STAGE").unwrap_or(d.bot_stage).clamp(1, 50),
-            bot_delay: var("BOT_DELAY_MS").map(Duration::from_millis).unwrap_or(d.bot_delay),
+            bot_fill: var::<f64>("BOT_FILL_SECS")
+                .filter(|s| s.is_finite())
+                .map(|s| Duration::from_secs_f64(s.clamp(0.0, 120.0)))
+                .unwrap_or(d.bot_fill),
             gem_passives: var("ONLINE_GEM_PASSIVES").unwrap_or(d.gem_passives),
             start_in: var::<f64>("MATCH_START_IN").unwrap_or(d.start_in).clamp(0.0, 10.0),
             max_secs: var::<f64>("MATCH_MAX_SECS").unwrap_or(d.max_secs).clamp(10.0, 3600.0),
@@ -205,6 +219,8 @@ pub struct Seat {
     pub deck: Deck,
     /// The game's protocol version (2 to 4): 3 and up can reconnect, 4 reports its locks.
     pub protocol: u32,
+    /// Their trophies when they joined: the queue pairs by these, and the bot's stage.
+    pub trophies: i64,
     pub out: mpsc::Sender<Out>,
     pub inbox: Inbox,
     /// None in tests: nothing is saved.
@@ -218,10 +234,17 @@ impl Seat {
     }
 }
 
+/// Players waiting for a match, and whether the matchmaker task is running.
+#[derive(Default)]
+struct Queue {
+    /// Since when each one waits, in the order they joined.
+    seats: Vec<(Instant, Seat)>,
+    matching: bool,
+}
+
 pub struct Lobby {
     pub cfg: Config,
-    /// The PvP seat waiting for an opponent, and since when.
-    waiting: Mutex<Option<(Instant, Seat)>>,
+    queue: Mutex<Queue>,
     /// Each connected account's newest connection: its number and how to tell it to end.
     connected: Mutex<HashMap<Uuid, (u64, oneshot::Sender<()>)>>,
     next_connection: AtomicU64,
@@ -234,7 +257,7 @@ impl Lobby {
     pub fn new(cfg: Config) -> Arc<Lobby> {
         Arc::new(Lobby {
             cfg,
-            waiting: Mutex::new(None),
+            queue: Mutex::new(Queue::default()),
             connected: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
             rooms: room::Rooms::default(),
@@ -263,34 +286,67 @@ impl Lobby {
         (Connected(self.clone(), player, n), rx)
     }
 
-    /// Puts a player in the queue: a bot joins after a moment, or the next player does.
+    /// Puts a player in the queue; the matchmaker finds them an opponent.
     pub fn join(self: &Arc<Self>, seat: Seat) {
-        let joined = Instant::now();
         seat.send(ServerMsg::Queued { bots: self.cfg.bots });
-        if self.cfg.bots {
-            let lobby = self.clone();
-            lobby.stats().waiting_for_bot.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                tokio::time::sleep(lobby.cfg.bot_delay).await;
-                lobby.stats().waiting_for_bot.fetch_sub(1, Ordering::Relaxed);
-                if lobby.draining() {
-                    seat.send(error("server_restarting", RESTARTING));
-                } else if !seat.out.is_closed() {
-                    lobby.stats().waited(joined.elapsed());
-                    room::start(lobby.cfg.clone(), lobby.rooms.clone(), seat, None);
-                }
-            });
+        let mut q = self.queue.lock().unwrap();
+        q.seats.push((Instant::now(), seat));
+        if !q.matching {
+            q.matching = true;
+            tokio::spawn(self.clone().matchmaker());
+        }
+    }
+
+    /// Runs while anyone waits: every MATCH_EVERY, one pass of `match_up`.
+    async fn matchmaker(self: Arc<Self>) {
+        let mut every = tokio::time::interval(MATCH_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let mut q = self.queue.lock().unwrap();
+            self.match_up(&mut q.seats);
+            if q.seats.is_empty() {
+                q.matching = false;
+                return;
+            }
+        }
+    }
+
+    /// Drops seats whose connection is gone, starts matches for the pairs, and gives a bot
+    /// to whoever waited `bot_fill` without one. While draining, everyone waiting is told
+    /// the server is restarting.
+    fn match_up(&self, seats: &mut Vec<(Instant, Seat)>) {
+        seats.retain(|(_, seat)| !seat.out.is_closed());
+        if self.draining() {
+            for (_, seat) in seats.drain(..) {
+                seat.send(error("server_restarting", RESTARTING));
+            }
             return;
         }
-        let mut waiting = self.waiting.lock().unwrap();
-        match waiting.take() {
-            Some((since, first)) if !first.out.is_closed() => {
-                self.stats().waited(since.elapsed());
-                self.stats().waited(Duration::ZERO);
-                room::start(self.cfg.clone(), self.rooms.clone(), first, Some(seat));
-            }
-            _ => *waiting = Some((joined, seat)),
+        let now = Instant::now();
+        let waiting: Vec<(i64, f64)> = seats.iter().map(|(since, seat)| (seat.trophies, (now - *since).as_secs_f64())).collect();
+        let pairs = pairs(&waiting);
+        let mut left: Vec<Option<(Instant, Seat)>> = seats.drain(..).map(Some).collect();
+        for (i, j) in pairs {
+            let (Some((a_since, a)), Some((b_since, b))) = (left[i].take(), left[j].take()) else { continue };
+            self.stats().waited(now - a_since);
+            self.stats().waited(now - b_since);
+            room::start(self.cfg.clone(), self.rooms.clone(), a, room::Opponent::Player(b));
         }
+        for (since, seat) in left.into_iter().flatten() {
+            if self.cfg.bots && now - since >= self.cfg.bot_fill {
+                self.stats().waited(now - since);
+                let stage = content().trophies.bot_stage(seat.trophies);
+                room::start(self.cfg.clone(), self.rooms.clone(), seat, room::Opponent::Bot(stage));
+            } else {
+                seats.push((since, seat));
+            }
+        }
+    }
+
+    /// Players in the queue whose connection is still open.
+    fn queued(&self) -> i64 {
+        self.queue.lock().unwrap().seats.iter().filter(|(_, seat)| !seat.out.is_closed()).count() as i64
     }
 
     /// Shutting down: refuses new matches, lets running ones play on for up to
@@ -298,7 +354,7 @@ impl Lobby {
     /// the last messages, with the counts it logged last. Resumes still work meanwhile.
     pub async fn drain(&self) -> stats::Snapshot {
         self.draining.store(true, Ordering::Relaxed);
-        if let Some((_, seat)) = self.waiting.lock().unwrap().take() {
+        for (_, seat) in self.queue.lock().unwrap().seats.drain(..) {
             seat.send(error("server_restarting", RESTARTING));
         }
         let playing = self.stats().playing();
@@ -317,7 +373,7 @@ impl Lobby {
         while (self.stats().connections.load(Ordering::Relaxed) > 0 || self.stats().playing() > 0) && Instant::now() < until {
             tokio::time::sleep(every).await;
         }
-        let last = self.stats().take(false); // the last minute's counts, before they're lost
+        let last = self.stats().take(self.queued()); // the last minute's counts, before they're lost
         last.log();
         tracing::info!(connections = self.stats().connections.load(Ordering::Relaxed), "drained");
         last
@@ -328,8 +384,7 @@ impl Lobby {
         let mut every = tokio::time::interval_at(Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
         loop {
             every.tick().await;
-            let pvp_waiting = self.waiting.lock().unwrap().as_ref().is_some_and(|(_, s)| !s.out.is_closed());
-            let s = self.stats().take(pvp_waiting);
+            let s = self.stats().take(self.queued());
             if !s.idle() {
                 s.log();
             }
@@ -350,6 +405,33 @@ impl Lobby {
         if ok { &self.stats().resumed } else { &self.stats().resume_failed }.fetch_add(1, Ordering::Relaxed);
         ok
     }
+}
+
+/// Which waiting players to pair, from each one's trophies and seconds waited (in the order
+/// they joined): the closest trophies first, then who joined first. Two pair when their
+/// trophies differ by at most the window of the one who waited longer.
+fn pairs(waiting: &[(i64, f64)]) -> Vec<(usize, usize)> {
+    let window = |secs: f64| PAIR_WINDOW + PAIR_WIDEN * secs;
+    let mut close = Vec::new();
+    for i in 0..waiting.len() {
+        for j in i + 1..waiting.len() {
+            let gap = (waiting[i].0 - waiting[j].0).abs();
+            if gap as f64 <= window(waiting[i].1.max(waiting[j].1)) {
+                close.push((gap, i, j));
+            }
+        }
+    }
+    close.sort_unstable();
+    let mut paired = vec![false; waiting.len()];
+    let mut out = Vec::new();
+    for (_, i, j) in close {
+        if !paired[i] && !paired[j] {
+            paired[i] = true;
+            paired[j] = true;
+            out.push((i, j));
+        }
+    }
+    out
 }
 
 /// Removes the account from the connected set when its connection ends, unless a newer
@@ -461,6 +543,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                                 break;
                             }
                         };
+                        let trophies = crate::progress::routes::trophies(&db, id).await;
                         let (in_tx, in_rx) = mpsc::channel(QUEUE);
                         to_room = Some(in_tx);
                         protocol = protocol_version;
@@ -471,6 +554,7 @@ async fn connection(mut socket: WebSocket, lobby: Arc<Lobby>, db: PgPool, id: Uu
                             deck_data: deck,
                             deck: checked,
                             protocol,
+                            trophies,
                             out: out_tx.clone(),
                             inbox: in_rx,
                             record: Some(record),
@@ -574,6 +658,18 @@ mod tests {
         drop(second);
         drop(other);
         assert!(lobby.connected.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairs_by_trophies() {
+        // (trophies, seconds waited), in the order they joined.
+        assert_eq!(pairs(&[(100, 0.0), (250, 0.0), (290, 0.0)]), [(1, 2)], "the closest");
+        assert_eq!(pairs(&[(0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]), [(0, 1), (2, 3)], "who joined first");
+        assert!(pairs(&[(0, 0.0), (201, 0.0)]).is_empty(), "the window is 200");
+        assert_eq!(pairs(&[(0, 4.0), (300, 0.0)]), [(0, 1)], "200 + 25 x 4 s, the longer wait's");
+        assert!(pairs(&[(0, 3.9), (300, 3.9)]).is_empty());
+        assert_eq!(pairs(&[(0, 0.0), (150, 0.0), (300, 0.0)]), [(0, 1)], "a tie goes to who joined first");
+        assert!(pairs(&[(7, 30.0)]).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
