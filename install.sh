@@ -97,12 +97,12 @@ else
 	warn "no answer on https://$DOMAIN/healthcheck yet. See: docker compose logs caddy server"
 fi
 
-say "Daily database backup at 03:30 (kept 14 days) in $BACKUPS"
+say "Daily database backup at 03:30 (kept 7 days) in $BACKUPS"
 mkdir -p "$BACKUPS"
 chmod 700 "$BACKUPS"
 cat > /etc/cron.d/block_coliseum_backup <<EOF
 SHELL=/bin/bash
-30 3 * * * root set -o pipefail; cd $PWD && docker compose exec -T postgres pg_dump -U nakama nakama | gzip > $BACKUPS/nakama-\$(date +\%F).sql.gz && find $BACKUPS -name '*.sql.gz' -mtime +14 -delete
+30 3 * * * root set -o pipefail; cd $PWD && docker compose exec -T postgres pg_dump -U nakama nakama | gzip > $BACKUPS/nakama-\$(date +\%F).sql.gz && find $BACKUPS -name '*.sql.gz' -mtime +6 -delete
 EOF
 
 docker compose ps --format 'table {{.Service}}\t{{.Status}}'

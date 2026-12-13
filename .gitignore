@@ -4,3 +4,6 @@
 # Local notes, not published
 README.md
 server/target
+
+# Database backups copied from the VPS (tools/pull_backup.sh): account data
+backups/
