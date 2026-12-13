@@ -235,7 +235,11 @@ pub fn tuning() -> &'static Tuning {
     TUNING.get_or_init(|| Tuning::new(content()).expect("content.json is checked when it loads"))
 }
 
-/// An effect on the opponent's board.
+/// How long an older game's Freeze stopped the opponent (protocol 4 and before), times
+/// the set bonus. Today's Freeze holds the player's own piece (`Tuning::freeze_secs`).
+pub const LEGACY_FREEZE_SECS: f64 = 1.5;
+
+/// An effect on the opponent's board. Freeze only comes from older games (`Board::legacy`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
     Junk(i32),
@@ -266,6 +270,11 @@ pub struct Board {
     /// The opponent's Redline pieces on its board; set by whoever runs the match.
     pub remote_redline: i32,
     pub passives: bool,
+    /// The rules of protocol 4 and before, for a board that replays such a game: Freeze
+    /// stops the opponent for LEGACY_FREEZE_SECS, Frostbite freezes the opponent, and a rush
+    /// or mirror doesn't add to one already there (the longer or bigger one counts). Off:
+    /// today's rules, as the game plays them (DESIGN.md, Piece skills).
+    pub legacy: bool,
     bag_rng: SplitMix64,
     junk_rng: SplitMix64,
     bag: Vec<usize>,
@@ -280,9 +289,14 @@ pub struct Board {
     pub pending_garbage: i32,
     pub over: bool,
     fall_timer: f64,
+    /// Seconds an older game's Freeze stops this board: nothing falls or moves.
     pub frozen: f64,
+    /// Seconds left of this board's own Freeze: the piece doesn't fall, but moves and drops.
+    pub held: f64,
     pub rushed: f64,
     mirror: i32,
+    /// Rows the Mirrors of the current lock's clear added up to.
+    mirror_chain: i32,
     /// Locked pieces with blocks still on the board, oldest first: (piece id, shape).
     alive: Vec<(i32, usize)>,
     /// Skills fired and their power, for whoever runs the match to show and empty.
@@ -393,6 +407,7 @@ impl Board {
             outbox: Vec::new(),
             remote_redline: 0,
             passives: true,
+            legacy: false,
             bag_rng,
             junk_rng,
             bag: Vec::new(),
@@ -408,8 +423,10 @@ impl Board {
             over: false,
             fall_timer: 0.0,
             frozen: 0.0,
+            held: 0.0,
             rushed: 0.0,
             mirror: 0,
+            mirror_chain: 0,
             alive: Vec::new(),
             fired: Vec::new(),
             unlocked: Skill::ALL.to_vec(),
@@ -496,6 +513,10 @@ impl Board {
         }
         self.rushed = (self.rushed - delta).max(0.0);
         self.tick_passives(delta);
+        if self.held > 0.0 {
+            self.held = (self.held - delta).max(0.0);
+            return;
+        }
         self.fall_timer += delta;
         let mut step = (0.8 - self.level() as f64 * 0.07).max(0.1) * (1.0 + tuning().magma_slow * self.passive(Passive::Magma) as f64);
         if self.remote_redline > 0 {
@@ -562,6 +583,7 @@ impl Board {
             }
             self.rushed = (self.rushed - d).max(0.0);
             self.tick_passives(d);
+            self.held = (self.held - d).max(0.0);
         }
     }
 
@@ -619,7 +641,11 @@ impl Board {
             self.frost_timer += delta * frost as f64;
             if self.frost_timer >= t.frostbite_every {
                 self.frost_timer -= t.frostbite_every;
-                self.outbox.push(Effect::Freeze(t.frostbite_secs));
+                if self.legacy {
+                    self.outbox.push(Effect::Freeze(t.frostbite_secs));
+                } else {
+                    self.held += t.frostbite_secs;
+                }
             }
         }
     }
@@ -646,7 +672,8 @@ impl Board {
         match e {
             Effect::Junk(rows) => self.receive_garbage(rows.max(0)),
             Effect::Freeze(secs) => self.frozen = self.frozen.max(secs),
-            Effect::Rush(secs) => self.rushed = self.rushed.max(secs),
+            Effect::Rush(secs) if self.legacy => self.rushed = self.rushed.max(secs),
+            Effect::Rush(secs) => self.rushed += secs.max(0.0),
         }
     }
 
@@ -725,7 +752,13 @@ impl Board {
                 let cleared = clear_full_rows(&mut self.grid);
                 self.on_clear(cleared);
             }
-            Skill::Mirror => self.mirror = self.mirror.max(roundi(t.mirror_rows * p)),
+            Skill::Mirror if self.legacy => self.mirror = self.mirror.max(roundi(t.mirror_rows * p)),
+            // The Mirrors of one clear add up; a later clear's replaces the waiting rows only
+            // if bigger (a Mirror set piling up over many clears would send 20 rows at once).
+            Skill::Mirror => {
+                self.mirror_chain += roundi(t.mirror_rows * p);
+                self.mirror = self.mirror.max(self.mirror_chain);
+            }
             Skill::Rush => self.outbox.push(Effect::Rush(t.rush_secs * p)),
             Skill::Hook => self.pull_junk(roundi(t.hook_rows * p)),
             Skill::Lift => {
@@ -736,7 +769,8 @@ impl Board {
                     self.sent += rows;
                 }
             }
-            Skill::Freeze => self.outbox.push(Effect::Freeze(t.freeze_secs * p)),
+            Skill::Freeze if self.legacy => self.outbox.push(Effect::Freeze(LEGACY_FREEZE_SECS * p)),
+            Skill::Freeze => self.held += t.freeze_secs * p,
             Skill::Bomb => {
                 let (tx, ty) = self.top_block();
                 let r = roundi(t.bomb_radius * p) + t.nova_size * self.passive(Passive::Nova);
@@ -787,6 +821,7 @@ impl Board {
             });
         }
         self.drop_rows = 0;
+        self.mirror_chain = 0;
         for &(vx, vy) in &self.cells {
             let gy = self.py + vy;
             if gy < 0 {
@@ -827,7 +862,9 @@ impl Board {
         if attack > 0 && self.mirror > 0 {
             attack += self.mirror;
             self.mirror = 0;
+            self.mirror_chain = 0;
         }
+        let attack = attack.min(H as i32); // 18 rows, a full board, is the most one attack can do
         if attack > 0 {
             self.outbox.push(Effect::Junk(attack));
             self.sent += attack;

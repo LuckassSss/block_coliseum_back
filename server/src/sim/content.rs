@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn tuning_has_the_games_numbers() {
         let t = super::super::board::tuning();
-        assert_eq!((t.drill_blocks, t.shield_rows, t.quake_columns, t.rush_secs, t.freeze_secs), (4.0, 2.0, 3.0, 3.0, 1.5));
+        assert_eq!((t.drill_blocks, t.shield_rows, t.quake_columns, t.rush_secs, t.freeze_secs), (4.0, 2.0, 3.0, 3.0, 5.0));
         assert_eq!((t.hook_rows, t.lift_rows, t.mirror_rows, t.bomb_radius), (1.0, 1.0, 1.0, 1.0));
         assert_eq!(t.set_tiers, vec![(9, 1.0), (6, 0.5), (3, 0.25)]);
         assert_eq!((t.passive_max, t.bastion_holes, t.reflection_rows, t.arcane_every, t.nova_size), (3, 1, 1, 4, 1));

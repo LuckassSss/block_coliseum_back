@@ -42,10 +42,12 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    pub fn new(room: &str, side: usize, seed: u64, deck: &Deck, gem_passives: bool) -> Shadow {
+    /// `protocol`: the game's version; before 5 it plays the older rules (`Board::legacy`).
+    pub fn new(room: &str, side: usize, seed: u64, deck: &Deck, gem_passives: bool, protocol: u32) -> Shadow {
         let mut board = Board::new(seed);
         board.set_loadout(deck.skills, deck.passives);
         board.passives = gem_passives;
+        board.legacy = protocol < 5;
         Shadow {
             room: room.into(),
             side,
@@ -171,6 +173,7 @@ fn same_effects(a: &[Effect], b: &[Effect]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::play::protocol::PROTOCOL_VERSION;
     use crate::sim::{board::Skill, bot::Bot};
 
     /// A bot plays a board that records its locks; the shadow replays them.
@@ -188,7 +191,7 @@ mod tests {
     }
 
     fn shadow(seed: u64) -> Shadow {
-        Shadow::new("r", 0, seed, &Deck::bot(), false)
+        Shadow::new("r", 0, seed, &Deck::bot(), false, PROTOCOL_VERSION)
     }
 
     /// Two bots play a match the way `sim::tests::play_pair` (and the game's test.gd) does;
@@ -219,9 +222,10 @@ mod tests {
         log
     }
 
-    /// Replays a played board from its locks and the effects it got.
+    /// Replays a played board from its locks and the effects it got, as the game that
+    /// played it (an older one for a legacy board).
     fn replay(b: &Board, deck: &Deck, passives: bool, got: &[Effect], sent: &[Effect], seed: u64) -> Shadow {
-        let mut s = Shadow::new("r", 0, seed, deck, passives);
+        let mut s = Shadow::new("r", 0, seed, deck, passives, if b.legacy { 4 } else { PROTOCOL_VERSION });
         for &e in got {
             s.incoming(e);
         }
@@ -248,21 +252,31 @@ mod tests {
             assert_eq!(s.summary(), "ok", "default decks");
             assert_eq!((s.board.grid.clone(), s.board.score, s.board.piece_id, s.board.sent), (b.grid.clone(), b.score, b.piece_id, b.sent));
         }
-        assert!(a.placed.len() > 100 && la.0.len() > 10, "a real match: {} locks, {} effects", a.placed.len(), la.0.len());
+        assert!(a.placed.len() > 80 && la.0.len() > 10, "a real match: {} locks, {} effects", a.placed.len(), la.0.len());
 
-        // Freeze on all 9 shapes against Lift: freezes the other board must wait out.
+        // Freeze on all 9 shapes against Lift. Protocol 4 rules: freezes the other board
+        // must wait out. Today's: the freezes hold the Freeze board's own pieces.
         let freeze = Deck { skills: [Some(Skill::Freeze); 9], ..Deck::bot() };
         let lift = Deck { skills: [Some(Skill::Lift); 9], ..Deck::bot() };
-        let mut a = Board::new(99);
-        let mut c = Board::new(99);
-        a.set_loadout(freeze.skills, freeze.passives);
-        c.set_loadout(lift.skills, lift.passives);
-        let [la, lc] = duel(&mut a, &mut c, &mut Bot::new(0.15, 0.05, 3), &mut Bot::new(0.3, 0.1, 4));
-        assert!(lc.0.iter().filter(|e| matches!(e, Effect::Freeze(_))).count() > 5, "freezes reached the lift board");
-        for (b, deck, (got, sent)) in [(&a, &freeze, &la), (&c, &lift, &lc)] {
-            let s = replay(b, deck, true, got, sent, 99);
-            assert_eq!(s.summary(), "ok", "freeze vs lift");
-            assert_eq!((s.board.grid.clone(), s.board.score, s.board.sent), (b.grid.clone(), b.score, b.sent));
+        for legacy in [true, false] {
+            let mut a = Board::new(99);
+            let mut c = Board::new(99);
+            a.legacy = legacy;
+            c.legacy = legacy;
+            a.set_loadout(freeze.skills, freeze.passives);
+            c.set_loadout(lift.skills, lift.passives);
+            let [la, lc] = duel(&mut a, &mut c, &mut Bot::new(0.15, 0.05, 3), &mut Bot::new(0.3, 0.1, 4));
+            let freezes = lc.0.iter().filter(|e| matches!(e, Effect::Freeze(_))).count();
+            if legacy {
+                assert!(freezes > 5, "freezes reached the lift board");
+            } else {
+                assert_eq!(freezes, 0, "a freeze stays on its own board");
+            }
+            for (b, deck, (got, sent)) in [(&a, &freeze, &la), (&c, &lift, &lc)] {
+                let s = replay(b, deck, true, got, sent, 99);
+                assert_eq!(s.summary(), "ok", "freeze vs lift, legacy {legacy}");
+                assert_eq!((s.board.grid.clone(), s.board.score, s.board.sent), (b.grid.clone(), b.score, b.sent));
+            }
         }
     }
 
@@ -293,7 +307,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let mut s = Shadow::new("r", 0, seed, &Deck::bot(), false);
+            let mut s = Shadow::new("r", 0, seed, &Deck::bot(), false, PROTOCOL_VERSION);
             for &e in &got {
                 s.incoming(e);
             }

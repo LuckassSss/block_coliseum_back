@@ -39,7 +39,10 @@
 //! RECONNECT_SECS for a `resume` before it counts as a loss. Protocol 2 players get none of
 //! this (no seq, resume, alive, opponent_away/back); their drop is a loss at once. The server
 //! speaks the current protocol and the ones before it back to OLDEST_PROTOCOL, and they can
-//! meet in one match. Protocol 4 is protocol 3 plus `placed`.
+//! meet in one match. Protocol 4 is protocol 3 plus `placed`. Protocol 5 has the same
+//! messages with new rules (sim::Board::legacy is off): Freeze holds the player's own piece
+//! and is never sent; rushes and mirrors stack. A protocol 4 player in the same match
+//! still sends freezes, and a protocol 5 game still applies them.
 //!
 //! One match per connection: after match_end the server closes it. Connect again to play again.
 //! The server pings every 5 s and closes a connection it hears nothing from for 15 s. A newer
@@ -61,7 +64,8 @@ use crate::sim::{
 /// its pieces dropped, so it is asked to update.
 /// 3: seq, resume, alive, opponent_away/back (reconnecting).
 /// 4: `placed`, each lock, for the server to replay.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: Freeze is defense (holds your own piece); rushes and mirrors stack.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// The oldest version still accepted: at least the one before, so the server can be deployed
 /// before the game reaches players. 2 until a protocol 3+ game is out: that's what players
 /// have (2026-12).

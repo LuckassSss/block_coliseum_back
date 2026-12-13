@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use super::protocol::{BoardEvent, BoardState};
 use crate::sim::{
-    board::{set_power, tuning, Passive, Skill, H, W},
+    board::{set_power, tuning, Passive, Skill, H, LEGACY_FREEZE_SECS, W},
     Deck,
 };
 
@@ -61,6 +61,9 @@ pub struct Referee {
     tickets: Vec<(Skill, f64)>,
     fired: BTreeMap<&'static str, i64>,
     frosts: i64,
+    /// A protocol 4 or older game: its Freeze and Frostbite stop the opponent. Newer games
+    /// keep them on their own board and never send a freeze; the room sets this.
+    pub legacy: bool,
     /// Refusals by kind, for the room's log line.
     pub refused: BTreeMap<&'static str, u32>,
 }
@@ -81,6 +84,7 @@ impl Referee {
             tickets: Vec::new(),
             fired: BTreeMap::new(),
             frosts: 0,
+            legacy: true,
             refused: BTreeMap::new(),
         }
     }
@@ -196,6 +200,7 @@ impl Referee {
                     Verdict::Wait
                 }
             }
+            BoardEvent::Freeze { .. } if !self.legacy => Verdict::Refuse("freeze sent by a newer game"),
             BoardEvent::Freeze { secs } if self.passive(Passive::Frostbite) > 0 && *secs <= tune.frostbite_secs + EPS => {
                 // Frostbite: a short freeze every frostbite_every / pieces game seconds.
                 let most = 2.0 + t * self.passive(Passive::Frostbite) as f64 / tune.frostbite_every;
@@ -229,7 +234,7 @@ impl Referee {
                 match skill {
                     Skill::Mirror => self.junk += (tune.mirror_rows * p).round() as i64,
                     Skill::Lift => self.junk += (tune.lift_rows * p).round() as i64,
-                    Skill::Freeze => self.tickets.push((Skill::Freeze, tune.freeze_secs * p)),
+                    Skill::Freeze if self.legacy => self.tickets.push((Skill::Freeze, LEGACY_FREEZE_SECS * p)),
                     Skill::Rush => self.tickets.push((Skill::Rush, tune.rush_secs * p)),
                     _ => {}
                 }
@@ -308,7 +313,7 @@ mod tests {
                 Player {
                     board,
                     bot: Bot::for_stage(50, rng.next_u64()),
-                    referee: Referee::new(d[i], gem_passives),
+                    referee: Referee { legacy: false, ..Referee::new(d[i], gem_passives) }, // today's game
                     shown: (-1, false, -1, -1),
                     held: Vec::new(),
                     missed: 0,

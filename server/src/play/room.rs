@@ -228,6 +228,8 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Opponent) {
     let playing = Playing::new(rooms.stats.clone(), matches!(b, Opponent::Bot(_)));
 
     let mut sides = Vec::new();
+    // A bot plays by the rules of the game it meets (`Board::legacy`).
+    let legacy = a.protocol < 5;
     for (i, seat) in [Opponent::Player(a), b].into_iter().enumerate() {
         match seat {
             Opponent::Player(seat) => {
@@ -237,13 +239,15 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Opponent) {
                     Driver::Human(seat.out),
                 );
                 side.record = seat.record;
-                side.referee = Some(Referee::new(&seat.deck, cfg.gem_passives));
+                let mut referee = Referee::new(&seat.deck, cfg.gem_passives);
+                referee.legacy = seat.protocol < 5;
+                side.referee = Some(referee);
                 side.protocol = seat.protocol;
                 if seat.protocol >= 3 {
                     side.token = Some(hex::encode(rand::random::<[u8; 16]>()));
                 }
                 if seat.protocol >= 4 {
-                    side.shadow = Some(Shadow::new(&room_id, i, seed, &seat.deck, cfg.gem_passives));
+                    side.shadow = Some(Shadow::new(&room_id, i, seed, &seat.deck, cfg.gem_passives, seat.protocol));
                 }
                 sides.push(side);
             }
@@ -252,6 +256,7 @@ async fn run(cfg: Config, rooms: Rooms, a: Seat, b: Opponent) {
                 let mut board = Board::new(seed);
                 board.set_loadout(deck.skills, deck.passives);
                 board.passives = cfg.gem_passives;
+                board.legacy = legacy;
                 sides.push(Side::new(
                     PlayerInfo {
                         name: format!("Stage {stage} Bot"),
@@ -1202,18 +1207,19 @@ mod tests {
         assert!(!lobby.rejoin(&room_id, token, 0, out, mpsc::channel(1).1).await);
     }
 
-    /// A protocol 4 game against the bot, as main.gd plays it: each lock as `placed`, then
-    /// that frame's effects and board. The room's replay agrees with every report; made-up
-    /// scores are noticed.
+    /// A protocol 4 or 5 game against the bot, as main.gd plays it: each lock as `placed`,
+    /// then that frame's effects and board. The room's replay agrees with every report, by
+    /// the rules of that game's version; made-up scores are noticed.
     #[tokio::test(start_paused = true)]
-    async fn a_protocol_4_game_is_replayed() {
-        for cheat in [false, true] {
+    async fn a_protocol_4_or_5_game_is_replayed() {
+        for (cheat, protocol) in [(false, 4), (true, 4), (false, 5), (true, 5)] {
             let cfg = Config { max_secs: 120.0, ..fast() };
-            let (s, to_room, mut rx) = raw_seat("ann", 4);
+            let (s, to_room, mut rx) = raw_seat("ann", protocol);
             start(cfg.clone(), Rooms::default(), s, Opponent::Bot(50)); // a bot that sends junk
             let Some((_, ServerMsg::MatchStart { seed, room_id, .. })) = rx.recv().await else { panic!("match_start") };
             let mut board = Board::new(seed.parse().unwrap());
             board.passives = false;
+            board.legacy = protocol < 5;
             board.record = true;
             let mut bot = Bot::for_stage(50, 7);
             let mut shown = (-1, false, -1, -1);
@@ -1429,6 +1435,7 @@ mod tests {
         let mut board = Board::new(seed.parse().unwrap());
         board.set_loadout(deck.skills, deck.passives);
         board.passives = false;
+        board.legacy = true; // a protocol 3 game
         let mut bot = Bot::for_stage(50, 7);
         let mut shown = (-1, false, -1, -1);
         let dt = TICK.as_secs_f64() * cfg.speed;

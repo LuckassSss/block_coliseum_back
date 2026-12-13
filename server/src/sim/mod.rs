@@ -87,7 +87,7 @@ pub fn outcome(a_over: bool, a_score: i64, b_over: bool, b_score: i64, time_up: 
 
 #[cfg(test)]
 mod tests {
-    use super::board::{Board, Effect, Passive, Skill, GARBAGE, H, W};
+    use super::board::{tuning, Board, Effect, Passive, Skill, GARBAGE, H, W};
     use super::bot::Bot;
     use super::*;
 
@@ -153,9 +153,9 @@ mod tests {
         c.record = true;
         let (mut ba, mut bc) = (Bot::new(0.22, 0.08, 1), Bot::new(0.22, 0.08, 2));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, false);
-        assert_eq!(summary(f, &a, &c), [11964, 38868, 41030, 65, 67, 9, 9, 194, 180], "default decks");
+        assert_eq!(summary(f, &a, &c), [11928, 51824, 46290, 76, 71, 14, 13, 212, 213], "default decks");
         // The game reports the same locks the server replays (play/shadow.rs).
-        assert_eq!([placements(&a), placements(&c)], [[193, 3938531895, 19228032], [179, 3594325414, 17017728]], "placements");
+        assert_eq!([placements(&a), placements(&c)], [[211, 2618345605, 19998976], [212, 2682165933, 20237408]], "placements");
 
         let mut a = Board::new(99);
         let mut c = Board::new(99);
@@ -163,7 +163,7 @@ mod tests {
         c.set_loadout([Some(Skill::Lift); 9], [None; 9]);
         let (mut ba, mut bc) = (Bot::new(0.15, 0.05, 3), Bot::new(0.3, 0.1, 4));
         let f = play_pair(&mut a, &mut c, &mut ba, &mut bc, true);
-        assert_eq!(summary(f, &a, &c), [9884, 53326, 4044, 80, 17, 5, 2, 214, 66], "freeze set + gems vs lift set");
+        assert_eq!(summary(f, &a, &c), [83890, 4865036, 3584, 834, 16, 90, 1, 2014, 58], "freeze set + gems vs lift set");
     }
 
     /// Parity over every mechanic: the same lines as test.gd in the game (SKILL_PARITY,
@@ -173,27 +173,27 @@ mod tests {
     #[test]
     fn every_mechanic_as_the_game() {
         const SKILLS: &[(&str, [i64; 9])] = &[
-            ("none", [10638, 53464, 51960, 80, 77, 7, 14, 178, 218]),
-            ("drill", [20560, 66962, 180252, 89, 154, 6, 24, 371, 427]),
-            ("shield", [10902, 49452, 55182, 77, 80, 6, 14, 188, 224]),
-            ("quake", [10266, 50236, 52912, 76, 79, 10, 14, 177, 208]),
-            ("mirror", [7808, 31270, 40252, 59, 63, 14, 18, 133, 162]),
-            ("rush", [10638, 53464, 51370, 80, 77, 7, 14, 178, 218]),
-            ("hook", [12324, 61940, 77788, 86, 97, 12, 22, 211, 250]),
-            ("lift", [10434, 48066, 55840, 76, 79, 9, 17, 173, 214]),
-            ("freeze", [9714, 44492, 18320, 74, 40, 4, 12, 178, 113]),
-            ("bomb", [11649, 34346, 59044, 60, 82, 4, 16, 211, 242]),
+            ("none", [8008, 37998, 34482, 66, 60, 6, 12, 161, 168]),
+            ("drill", [15149, 66000, 104748, 86, 111, 9, 28, 327, 307]),
+            ("shield", [9492, 54716, 51804, 79, 75, 10, 18, 190, 199]),
+            ("quake", [8440, 62930, 42916, 85, 66, 13, 24, 179, 168]),
+            ("mirror", [3648, 10078, 10966, 30, 30, 28, 8, 72, 74]),
+            ("rush", [8008, 37998, 34362, 66, 60, 6, 12, 161, 168]),
+            ("hook", [9384, 50914, 49406, 76, 75, 8, 16, 191, 196]),
+            ("lift", [8802, 43642, 41792, 72, 68, 9, 12, 179, 184]),
+            ("freeze", [9816, 52586, 50240, 80, 75, 6, 15, 196, 207]),
+            ("bomb", [15648, 83466, 132296, 96, 124, 13, 39, 341, 326]),
         ];
         const PASSIVES: &[(&str, [i64; 9])] = &[
-            ("gunmetal", [20560, 84492, 180252, 89, 154, 6, 24, 371, 427]),
-            ("bastion", [6348, 15228, 21546, 40, 46, 1, 10, 109, 130]),
-            ("magma", [10280, 53370, 52912, 79, 79, 10, 14, 176, 208]),
-            ("reflection", [7188, 25824, 36380, 52, 60, 17, 16, 120, 147]),
-            ("redline", [10727, 53456, 53242, 80, 79, 7, 14, 179, 221]),
-            ("vine", [10683, 38290, 55086, 67, 80, 4, 14, 181, 224]),
-            ("arcane", [12032, 57828, 97000, 82, 104, 33, 30, 206, 243]),
-            ("frostbite", [7140, 25482, 9866, 51, 26, 7, 8, 138, 72]),
-            ("nova", [20846, 75378, 179522, 94, 154, 8, 23, 386, 427]),
+            ("gunmetal", [15149, 83320, 104748, 86, 111, 9, 28, 327, 307]),
+            ("bastion", [6564, 24182, 25916, 52, 49, 3, 16, 136, 136]),
+            ("magma", [8440, 63048, 42916, 85, 66, 13, 24, 179, 168]),
+            ("reflection", [3648, 10078, 10966, 30, 30, 28, 8, 72, 74]),
+            ("redline", [8008, 37998, 34320, 66, 60, 6, 12, 161, 168]),
+            ("vine", [9846, 51992, 51704, 78, 77, 7, 16, 200, 204]),
+            ("arcane", [5751, 18136, 27140, 43, 51, 17, 19, 116, 118]),
+            ("frostbite", [9816, 52586, 50240, 80, 75, 6, 15, 196, 207]),
+            ("nova", [15232, 63100, 98678, 84, 110, 8, 23, 338, 308]),
         ];
         fn play(skill: Option<Skill>, passive: Option<Passive>) -> [i64; 9] {
             let mut a = Board::new(11);
@@ -217,7 +217,11 @@ mod tests {
             let skin = content().skins.values().find(|s| s.passive() == Some(passive)).expect("a gem skin brings it");
             let got = play(skin.skill(), Some(passive));
             assert_eq!(Some(got), line(PASSIVES, passive.name()), "{} gems", passive.name());
-            assert_ne!(Some(got), line(SKILLS, &skin.skill), "{} changes the match", passive.name());
+            // As test.gd's SAME_AS_SET: Reflection needs a 3-line clear, and the Mirror match
+            // ends before one; Frostbite's pauses fall inside the Freeze set's own longer ones.
+            if !matches!(passive, Passive::Reflection | Passive::Frostbite) {
+                assert_ne!(Some(got), line(SKILLS, &skin.skill), "{} changes the match", passive.name());
+            }
         }
     }
 
@@ -285,22 +289,83 @@ mod tests {
 
     #[test]
     fn effects_go_to_the_outbox() {
+        let freeze = tuning().freeze_secs;
         let mut b = Board::new(1);
-        b.fire(Skill::Freeze, 2.0);
+        b.fire(Skill::Freeze, 2.0); // holds its own piece
         b.fire(Skill::Rush, 1.0);
         b.fire(Skill::Drill, 1.0); // works on its own board only
         b.receive_garbage(3);
         b.fire(Skill::Lift, 1.0);
-        assert_eq!(b.outbox, vec![Effect::Freeze(3.0), Effect::Rush(3.0), Effect::Junk(1)]);
-        assert_eq!(b.pending_garbage, 2);
+        assert_eq!(b.outbox, vec![Effect::Rush(3.0), Effect::Junk(1)]);
+        assert_eq!((b.pending_garbage, b.held), (2, freeze * 2.0));
         let mut o = Board::new(1);
         for e in b.outbox.drain(..) {
             o.apply(e);
         }
-        assert_eq!((o.frozen, o.rushed, o.pending_garbage), (3.0, 3.0, 1));
-        let y = o.py;
-        o.update(1.0);
-        assert!(o.py == y && !o.move_by(1, 0), "a frozen board doesn't fall or move");
+        o.apply(Effect::Rush(1.0));
+        assert_eq!((o.rushed, o.pending_garbage), (4.0, 1), "rushes stack");
+
+        // A held piece doesn't fall, but moves; then it falls again.
+        let y = b.py;
+        b.update(1.0);
+        assert!(b.py == y && b.move_by(1, 0) && b.rotate(), "a held piece doesn't fall, but moves and turns");
+        b.update(freeze * 2.0);
+        b.update(1.0);
+        assert!(b.held == 0.0 && b.py > y, "and falls again");
+
+        // An older game's freeze stops the whole board, as it did.
+        let mut f = Board::new(1);
+        f.apply(Effect::Freeze(1.5));
+        let y = f.py;
+        f.update(1.0);
+        assert!(f.py == y && !f.move_by(1, 0), "a frozen board doesn't fall or move");
+    }
+
+    /// Protocol 4 rules for a board replaying such a game: Freeze and Frostbite hit the
+    /// opponent, a rush or mirror doesn't add to one already there.
+    #[test]
+    fn legacy_rules() {
+        let mut b = Board::new(1);
+        b.legacy = true;
+        b.fire(Skill::Freeze, 2.0);
+        b.fire(Skill::Rush, 1.0);
+        assert_eq!((b.outbox.clone(), b.held), (vec![Effect::Freeze(board::LEGACY_FREEZE_SECS * 2.0), Effect::Rush(3.0)], 0.0));
+        b.apply(Effect::Rush(3.0));
+        b.apply(Effect::Rush(1.0));
+        assert_eq!(b.rushed, 3.0, "the longer rush counts");
+    }
+
+    /// Mirrors of one clear add up; a later clear's replaces the waiting rows only if bigger.
+    #[test]
+    fn mirrors_add_up_within_one_clear() {
+        let mut b = Board::new(1);
+        b.fire(Skill::Mirror, 1.75);
+        b.fire(Skill::Mirror, 1.0); // 2 + 1 rows
+        b.hard_drop(); // the next lock: a new clear
+        b.fire(Skill::Mirror, 1.0);
+        b.fire(Skill::Mirror, 1.75); // 1 + 2 rows: not more than the 3 waiting
+        let mut l = Board::new(1);
+        l.legacy = true;
+        l.fire(Skill::Mirror, 1.75);
+        l.fire(Skill::Mirror, 1.0);
+        // The mirror rows ride on the next attack: a 2-line clear sends 1 row plus them.
+        for (board, want) in [(&mut b, 1 + 3), (&mut l, 1 + 2)] {
+            board.pending_garbage = 0;
+            for x in 0..W {
+                board.grid[(H - 1) * W + x] = GARBAGE;
+                board.grid[(H - 2) * W + x] = GARBAGE;
+            }
+            board.grid[(H - 1) * W] = 0;
+            board.grid[(H - 2) * W] = 0;
+            board.outbox.clear();
+            board.typ = 0; // the I, stood up in column 0
+            board.cells = board::rotate_cells(&board::shape_cells(0), board::shape_size(0));
+            board.px = -2;
+            board.py = 0;
+            board.hard_drop();
+            let sent: i32 = board.outbox.iter().map(|e| if let Effect::Junk(r) = e { *r } else { 0 }).sum();
+            assert_eq!(sent, want, "legacy {}", board.legacy);
+        }
     }
 
     #[test]
@@ -316,7 +381,7 @@ mod tests {
         k.hard_drop();
         assert_eq!(k.lines, 1);
         assert_eq!(k.fired, vec![(Skill::Freeze, 1.0)]);
-        assert_eq!(k.outbox, vec![Effect::Freeze(1.5)]);
+        assert!(k.outbox.is_empty() && k.held == tuning().freeze_secs, "Freeze holds its own piece");
     }
 
     #[test]

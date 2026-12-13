@@ -301,7 +301,7 @@
       "blocks": 4
     },
     "freeze": {
-      "secs": 1.5
+      "secs": 5
     },
     "hook": {
       "rows": 1
